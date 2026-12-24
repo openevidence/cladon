@@ -502,9 +502,13 @@ template<int S> struct Coordinates {
         }
     }
 
+    static double to_coord(double u) { return 2.0 * u / (std::sqrt(1.0 + u) + 1.0); }
+    double x_lo(int e) const { return to_coord(scale[e] * min_t); }
+    double x_hi(int e) const { return to_coord(scale[e] * 10.0); }
+
     Vec encode(const Tree& t, const Model<S>& m) const {
         Vec x(npar);
-        for (int e = 0; e < E; ++e) x[e] = 2.0 * (std::sqrt(1.0 + scale[e] * std::max(0.0, t.edges[e].length)) - 1.0);
+        for (int e = 0; e < E; ++e) x[e] = to_coord(scale[e] * std::clamp(t.edges[e].length, min_t, 10.0));
         x[E] = std::log(m.alpha) * scale[E];
         if (exchange) {
             int k = E + 1;
@@ -586,14 +590,18 @@ template<int S> struct Coordinates {
             for (int r = 0; r < RATES; ++r) { num += z.branch[e][r].num; haz += z.branch[e][r].haz; }
             if (!(haz > 0.0)) continue;
             const double length = std::clamp(std::max(min_t, t.edges[e].length) * num / haz, min_t, 10.0);
-            const double step = 2.0 * (std::sqrt(1.0 + scale[e] * length) - 1.0) - x[e];
+            const double step = to_coord(scale[e] * length) - x[e];
             if (step * g[e] > 0.0) w[e] = step / g[e];
         }
         return w;
     }
 
     Vec project(const Vec& x, const Vec& g, Vec v) const {
-        for (int e = 0; e < E; ++e) if (x[e] <= 0.0 && (g[e] <= 0.0 || v[e] < 0.0)) v[e] = 0.0;
+        for (int e = 0; e < E; ++e) {
+            const double lo = x_lo(e), hi = x_hi(e);
+            if (x[e] <= lo * (1.0 + 1e-12) && (g[e] <= 0.0 || v[e] < 0.0)) v[e] = 0.0;
+            if (x[e] >= hi * (1.0 - 1e-12) && (g[e] >= 0.0 || v[e] > 0.0)) v[e] = 0.0;
+        }
         const double a_lo = std::log(0.02) * scale[E], a_hi = std::log(1e6) * scale[E];
         if (x[E] <= a_lo + 1e-12 * std::abs(a_lo) && (g[E] <= 0.0 || v[E] < 0.0)) v[E] = 0.0;
         if (x[E] >= a_hi - 1e-12 * std::abs(a_hi) && (g[E] >= 0.0 || v[E] > 0.0)) v[E] = 0.0;
@@ -619,11 +627,12 @@ template<int S, class Eval> double fit_parameters(Eval&& eval, Tree& t, Model<S>
         auto pg = c.project(x, g, g);
         auto d = c.project(x, g, sec.apply(pg, w));
         if (!(vdot(d, g) > 0.0)) { sec.hist.clear(); d = c.project(x, g, sec.apply(pg, w)); }
+        if (!(vdot(d, g) > 0.0)) break;
         Tree test = t; Model<S> mod = m; Vec x1;
         double next = ll, step = 1.0; bool accepted = false;
         while (step > EPS) {
             x1 = x; vaxpy(x1, step, d);
-            for (int e = 0; e < c.E; ++e) x1[e] = std::max(0.0, x1[e]);
+            for (int e = 0; e < c.E; ++e) x1[e] = std::clamp(x1[e], c.x_lo(e), c.x_hi(e));
             x1[c.E] = std::clamp(x1[c.E], std::log(0.02) * c.scale[c.E], std::log(1e6) * c.scale[c.E]);
             double predicted = vdot(g, vdelta(x1, x));
             if (predicted <= 0.0) { step *= 0.5; continue; }
@@ -665,12 +674,16 @@ template<int D> struct Info {
             for (int k = 0; k < j; ++k) h[k][j] = h[j][k];
         }
         Col best = x; double gain = 0.0;
-        for (unsigned mask = 0; mask < (1u << D); ++mask) {
+        auto solve_face = [&](const array<int8_t, D>& state, bool& hit_hi) -> bool {
             Mat0 H = h; Col d = g;
-            for (int i = 0; i < D; ++i) if ((mask >> i) & 1u) { d[i] = min_t - x[i]; H[i] = {}; H[i][i] = 1.0; }
-            bool singular = false;
             for (int i = 0; i < D; ++i) {
-                if (std::abs(H[i][i]) < 1e-30) { singular = true; break; }
+                if (state[i] != 0) {
+                    d[i] = (state[i] < 0 ? min_t : 10.0) - x[i];
+                    H[i] = {}; H[i][i] = 1.0;
+                }
+            }
+            for (int i = 0; i < D; ++i) {
+                if (std::abs(H[i][i]) < 1e-30) return false;
                 double w = 1.0 / H[i][i]; d[i] *= w;
                 for (int j = i + 1; j < D; ++j) H[i][j] *= w;
                 for (int k = 0; k < D; ++k) if (k != i) {
@@ -678,22 +691,48 @@ template<int D> struct Info {
                     for (int j = i + 1; j < D; ++j) H[k][j] -= b * H[i][j];
                 }
             }
-            if (singular) continue;
             Col t_try; bool infeasible = false;
             for (int i = 0; i < D; ++i) {
-                t_try[i] = ((mask >> i) & 1u) ? min_t : (x[i] + d[i]);
-                if (!std::isfinite(t_try[i]) || t_try[i] < min_t) infeasible = true;
-                else if (t_try[i] > 10.0) { t_try[i] = 10.0; d[i] = 10.0 - x[i]; }  // a saturated branch goes to the longest length
+                if (state[i] < 0) t_try[i] = min_t;
+                else if (state[i] > 0) t_try[i] = 10.0;
+                else {
+                    t_try[i] = x[i] + d[i];
+                    if (!std::isfinite(t_try[i]) || t_try[i] < min_t) infeasible = true;
+                    else if (t_try[i] > 10.0) { hit_hi = true; infeasible = true; }
+                }
             }
-            if (infeasible) continue;
+            if (infeasible) return false;
             double delta = 0.0; bool cert = true;
             for (int j = 0; j < D; ++j) {
                 double z = g[j]; for (int k = 0; k < D; ++k) z -= h[j][k] * d[k];
                 delta += 0.5 * d[j] * (g[j] + z);
-                cert &= !((mask >> j) & 1u) || z <= 0.0;
+                if (state[j] < 0) cert &= (z <= 0.0);
+                else if (state[j] > 0) cert &= (z >= 0.0);
             }
             if (delta > gain) { gain = delta; best = t_try; }
-            if (cert) break;
+            return cert;
+        };
+        bool hit_hi = false;
+        for (unsigned mask = 0; mask < (1u << D); ++mask) {
+            array<int8_t, D> st{};
+            for (int i = 0; i < D; ++i) st[i] = ((mask >> i) & 1u) ? -1 : 0;
+            if (solve_face(st, hit_hi)) return {gain, best};
+        }
+        if (hit_hi) {
+            unsigned total = 1;
+            for (int i = 0; i < D; ++i) total *= 3u;
+            for (unsigned code = 0; code < total; ++code) {
+                array<int8_t, D> st{};
+                unsigned c = code; bool has_hi = false;
+                for (int i = 0; i < D; ++i) {
+                    unsigned tr = c % 3u; c /= 3u;
+                    st[i] = (tr == 0u) ? 0 : (tr == 1u ? -1 : 1);
+                    if (st[i] > 0) has_hi = true;
+                }
+                if (!has_hi) continue;
+                bool dummy = false;
+                if (solve_face(st, dummy)) break;
+            }
         }
         return {gain, best};
     }
