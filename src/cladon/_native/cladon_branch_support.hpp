@@ -21,8 +21,126 @@ namespace cladon {
 namespace pathml {
 
 // How often every site pattern occurs in each resampled alignment, for a window of patterns.
+// Pure OpenMP-free AVX2+FMA 8-row x [bp0..bp1) micro-kernel:
+// Keeping `#pragma omp parallel for` OUTSIDE `CLADON_WIDE` prevents GCC from outlining `_omp_fn` without `target("avx2,fma")`!
+template<int NCOLS, bool ACCUMULATE>
+CLADON_INLINE void resample_panel_8x16_impl(
+    const float* __restrict X, int ldX, const float* __restrict T_full, float* __restrict Y,
+    int k0, int rk, int bp0, int bp1, int width
+) {
+    if (rk == 8) {
+        const float* x0 = X + (size_t)(k0 + 0) * ldX;
+        const float* x1 = X + (size_t)(k0 + 1) * ldX;
+        const float* x2 = X + (size_t)(k0 + 2) * ldX;
+        const float* x3 = X + (size_t)(k0 + 3) * ldX;
+        const float* x4 = X + (size_t)(k0 + 4) * ldX;
+        const float* x5 = X + (size_t)(k0 + 5) * ldX;
+        const float* x6 = X + (size_t)(k0 + 6) * ldX;
+        const float* x7 = X + (size_t)(k0 + 7) * ldX;
+        int bv = bp0;
+        for (; bv + 1 < bp1; bv += 2) {
+            Floats a00{}, a01{}, a10{}, a11{}, a20{}, a21{}, a30{}, a31{}, a40{}, a41{}, a50{}, a51{}, a60{}, a61{}, a70{}, a71{};
+            if constexpr (ACCUMULATE) {
+                std::memcpy(&a00, Y+(size_t)(k0+0)*NCOLS+bv*8, 32); std::memcpy(&a01, Y+(size_t)(k0+0)*NCOLS+(bv+1)*8, 32);
+                std::memcpy(&a10, Y+(size_t)(k0+1)*NCOLS+bv*8, 32); std::memcpy(&a11, Y+(size_t)(k0+1)*NCOLS+(bv+1)*8, 32);
+                std::memcpy(&a20, Y+(size_t)(k0+2)*NCOLS+bv*8, 32); std::memcpy(&a21, Y+(size_t)(k0+2)*NCOLS+(bv+1)*8, 32);
+                std::memcpy(&a30, Y+(size_t)(k0+3)*NCOLS+bv*8, 32); std::memcpy(&a31, Y+(size_t)(k0+3)*NCOLS+(bv+1)*8, 32);
+                std::memcpy(&a40, Y+(size_t)(k0+4)*NCOLS+bv*8, 32); std::memcpy(&a41, Y+(size_t)(k0+4)*NCOLS+(bv+1)*8, 32);
+                std::memcpy(&a50, Y+(size_t)(k0+5)*NCOLS+bv*8, 32); std::memcpy(&a51, Y+(size_t)(k0+5)*NCOLS+(bv+1)*8, 32);
+                std::memcpy(&a60, Y+(size_t)(k0+6)*NCOLS+bv*8, 32); std::memcpy(&a61, Y+(size_t)(k0+6)*NCOLS+(bv+1)*8, 32);
+                std::memcpy(&a70, Y+(size_t)(k0+7)*NCOLS+bv*8, 32); std::memcpy(&a71, Y+(size_t)(k0+7)*NCOLS+(bv+1)*8, 32);
+            }
+            const float* tp = T_full + bv * 8;
+            for (int c = 0; c < width; ++c, tp += NCOLS) {
+                Floats t0, t1;
+                std::memcpy(&t0, tp, 32);
+                std::memcpy(&t1, tp + 8, 32);
+                const float v0 = x0[c], v1 = x1[c], v2 = x2[c], v3 = x3[c], v4 = x4[c], v5 = x5[c], v6 = x6[c], v7 = x7[c];
+                a00 += t0 * v0; a01 += t1 * v0;
+                a10 += t0 * v1; a11 += t1 * v1;
+                a20 += t0 * v2; a21 += t1 * v2;
+                a30 += t0 * v3; a31 += t1 * v3;
+                a40 += t0 * v4; a41 += t1 * v4;
+                a50 += t0 * v5; a51 += t1 * v5;
+                a60 += t0 * v6; a61 += t1 * v6;
+                a70 += t0 * v7; a71 += t1 * v7;
+            }
+            std::memcpy(Y+(size_t)(k0+0)*NCOLS+bv*8, &a00, 32); std::memcpy(Y+(size_t)(k0+0)*NCOLS+(bv+1)*8, &a01, 32);
+            std::memcpy(Y+(size_t)(k0+1)*NCOLS+bv*8, &a10, 32); std::memcpy(Y+(size_t)(k0+1)*NCOLS+(bv+1)*8, &a11, 32);
+            std::memcpy(Y+(size_t)(k0+2)*NCOLS+bv*8, &a20, 32); std::memcpy(Y+(size_t)(k0+2)*NCOLS+(bv+1)*8, &a21, 32);
+            std::memcpy(Y+(size_t)(k0+3)*NCOLS+bv*8, &a30, 32); std::memcpy(Y+(size_t)(k0+3)*NCOLS+(bv+1)*8, &a31, 32);
+            std::memcpy(Y+(size_t)(k0+4)*NCOLS+bv*8, &a40, 32); std::memcpy(Y+(size_t)(k0+4)*NCOLS+(bv+1)*8, &a41, 32);
+            std::memcpy(Y+(size_t)(k0+5)*NCOLS+bv*8, &a50, 32); std::memcpy(Y+(size_t)(k0+5)*NCOLS+(bv+1)*8, &a51, 32);
+            std::memcpy(Y+(size_t)(k0+6)*NCOLS+bv*8, &a60, 32); std::memcpy(Y+(size_t)(k0+6)*NCOLS+(bv+1)*8, &a61, 32);
+            std::memcpy(Y+(size_t)(k0+7)*NCOLS+bv*8, &a70, 32); std::memcpy(Y+(size_t)(k0+7)*NCOLS+(bv+1)*8, &a71, 32);
+        }
+        if (bv < bp1) {
+            Floats a0{}, a1{}, a2{}, a3{}, a4{}, a5{}, a6{}, a7{};
+            if constexpr (ACCUMULATE) {
+                std::memcpy(&a0, Y+(size_t)(k0+0)*NCOLS+bv*8, 32); std::memcpy(&a1, Y+(size_t)(k0+1)*NCOLS+bv*8, 32);
+                std::memcpy(&a2, Y+(size_t)(k0+2)*NCOLS+bv*8, 32); std::memcpy(&a3, Y+(size_t)(k0+3)*NCOLS+bv*8, 32);
+                std::memcpy(&a4, Y+(size_t)(k0+4)*NCOLS+bv*8, 32); std::memcpy(&a5, Y+(size_t)(k0+5)*NCOLS+bv*8, 32);
+                std::memcpy(&a6, Y+(size_t)(k0+6)*NCOLS+bv*8, 32); std::memcpy(&a7, Y+(size_t)(k0+7)*NCOLS+bv*8, 32);
+            }
+            const float* tp = T_full + bv * 8;
+            for (int c = 0; c < width; ++c, tp += NCOLS) {
+                Floats t0; std::memcpy(&t0, tp, 32);
+                a0 += t0 * x0[c]; a1 += t0 * x1[c]; a2 += t0 * x2[c]; a3 += t0 * x3[c];
+                a4 += t0 * x4[c]; a5 += t0 * x5[c]; a6 += t0 * x6[c]; a7 += t0 * x7[c];
+            }
+            std::memcpy(Y+(size_t)(k0+0)*NCOLS+bv*8, &a0, 32); std::memcpy(Y+(size_t)(k0+1)*NCOLS+bv*8, &a1, 32);
+            std::memcpy(Y+(size_t)(k0+2)*NCOLS+bv*8, &a2, 32); std::memcpy(Y+(size_t)(k0+3)*NCOLS+bv*8, &a3, 32);
+            std::memcpy(Y+(size_t)(k0+4)*NCOLS+bv*8, &a4, 32); std::memcpy(Y+(size_t)(k0+5)*NCOLS+bv*8, &a5, 32);
+            std::memcpy(Y+(size_t)(k0+6)*NCOLS+bv*8, &a6, 32); std::memcpy(Y+(size_t)(k0+7)*NCOLS+bv*8, &a7, 32);
+        }
+    } else {
+        const int b0 = bp0 * 8, b1 = bp1 * 8;
+        for (int r = 0; r < rk; ++r) {
+            const float* xr = X + (size_t)(k0 + r) * ldX;
+            float* yr = Y + (size_t)(k0 + r) * NCOLS;
+            if constexpr (!ACCUMULATE) std::fill(yr + b0, yr + b1, 0.0f);
+            for (int c = 0; c < width; ++c) {
+                const float xv = xr[c];
+                const float* tr = T_full + (size_t)c * NCOLS;
+                for (int b = b0; b < b1; ++b) yr[b] += tr[b] * xv;
+            }
+        }
+    }
+}
+template<int NCOLS, bool ACCUMULATE>
+CLADON_WIDE __attribute__((noinline)) void resample_panel_8x16_wide(
+    const float* X, int ldX, const float* T_full, float* Y, int k0, int rk, int bp0, int bp1, int width
+) {
+    resample_panel_8x16_impl<NCOLS, ACCUMULATE>(X, ldX, T_full, Y, k0, rk, bp0, bp1, width);
+}
+template<int NCOLS, bool ACCUMULATE>
+__attribute__((noinline)) void resample_panel_8x16_base(
+    const float* X, int ldX, const float* T_full, float* Y, int k0, int rk, int bp0, int bp1, int width
+) {
+    resample_panel_8x16_impl<NCOLS, ACCUMULATE>(X, ldX, T_full, Y, k0, rk, bp0, bp1, width);
+}
+template<int NCOLS, bool ACCUMULATE>
+inline void resample_gemm_full(const float* X, int ldX, const float* T_full, float* Y, int rows, int width) {
+    static_assert(NCOLS % 8 == 0, "NCOLS must be multiple of 8");
+    constexpr int NV = NCOLS / 8;
+    constexpr int BV_STEP = 8;
+    const int n_kblocks = (rows + 7) / 8;
+    const int n_bpanels = (NV + BV_STEP - 1) / BV_STEP;
+    const int tot_work  = n_kblocks * n_bpanels;
+    const auto fn = wide_cpu() ? resample_panel_8x16_wide<NCOLS, ACCUMULATE> : resample_panel_8x16_base<NCOLS, ACCUMULATE>;
+    #pragma omp parallel for schedule(static)
+    for (int wid = 0; wid < tot_work; ++wid) {
+        const int k0 = (wid / n_bpanels) * 8;
+        const int bp0 = (wid % n_bpanels) * BV_STEP;
+        const int bp1 = std::min(NV, bp0 + BV_STEP);
+        const int rk = std::min(8, rows - k0);
+        fn(X, ldX, T_full, Y, k0, rk, bp0, bp1, width);
+    }
+}
+
 struct Resampling {
-    static constexpr int DRAWS = 1112;
+    AlignedArray<float> fcounts;
+    static constexpr int DRAWS = SUPPORT_DRAWS;
     static constexpr int EXACT = 65536;      // sites up to which counts are multinomial; longer alignments use Poisson counts
     static constexpr int WINDOW = 32768;     // patterns held at a time once counts are independent
     const vector<int>& weight;
@@ -37,9 +155,17 @@ struct Resampling {
         for (int x : w) sites += x;
         if (sites > EXACT) window = std::min(patterns, WINDOW);
         const size_t size = (size_t)window * DRAWS;
+#ifndef CLADON_CUDA
+        fcounts.size(size);
+        // Preserve active variant type (Count quantization) with zero duplicate CPU buffer allocation.
+        if (sites <= UINT8_MAX) counts.emplace<0>(0);
+        else if (sites <= UINT16_MAX) counts.emplace<1>(0);
+        else counts.emplace<2>(0);
+#else
         if (sites <= UINT8_MAX) counts.emplace<0>(size);
         else if (sites <= UINT16_MAX) counts.emplace<1>(size);
         else counts.emplace<2>(size);
+#endif
         restart();
         if (sites > EXACT) return;
         keep.resize(patterns);
@@ -105,7 +231,12 @@ struct Resampling {
                             }
                         }
                     }
-                    for (int c = 0; c < size; ++c) table[(size_t)c * DRAWS + b] = (Count)row[c];
+                    float* fc = fcounts.get();
+                    if (fc) {
+                        for (int c = 0; c < size; ++c) fc[(size_t)c * DRAWS + b] = (float)(Count)row[c];
+                    } else {
+                        for (int c = 0; c < size; ++c) table[(size_t)c * DRAWS + b] = (Count)row[c];
+                    }
                 }
             }
         }, counts);
@@ -118,6 +249,10 @@ struct Resampling {
     }
     template<class Count> CLADON_WIDE void add_wide(const Count* line, const float* x, int size, float* sum) { add_impl(line, x, size, sum); }
     void add(const float* x, int size, float* sum) const {
+        if (const float* fc = fcounts.get()) {
+            if (wide_cpu()) add_wide(fc, x, size, sum); else add_impl(fc, x, size, sum);
+            return;
+        }
         std::visit([&](const auto& table) { if (wide_cpu()) add_wide(table.data(), x, size, sum); else add_impl(table.data(), x, size, sum); }, counts);
     }
 };
@@ -178,12 +313,17 @@ template<int S> void branch_supports(RatioEngine<S>& engine, Tree& t, double ll,
     auto resampled = [&](const vector<float>& x) {         // rows of site values -> their sums over every resampled alignment
         const int rows = (int)(x.size() / P);
         vector<float> sum((size_t)rows * Resampling::DRAWS, 0.0f);
+        if (rows == 0) return sum;
         if (!whole) draw.restart();
         for (int c = 0; c < P; c += draw.window) {
             const int width = std::min(draw.window, P - c);
             if (!whole) draw.load(c, width);
-            #pragma omp parallel for schedule(static)
-            for (int k = 0; k < rows; ++k) draw.add(x.data() + (size_t)k * P + c, width, sum.data() + (size_t)k * Resampling::DRAWS);
+#ifdef CLADON_CUDA
+            std::visit([&](const auto& table) { engine.gpu.resampled(table, x, sum, P, Resampling::DRAWS, c, width); }, draw.counts);
+#else
+            if (c == 0) resample_gemm_full<Resampling::DRAWS, false>(x.data(), P, draw.fcounts.get(), sum.data(), rows, width);
+            else        resample_gemm_full<Resampling::DRAWS, true>(x.data() + c, P, draw.fcounts.get(), sum.data(), rows, width);
+#endif
         }
         return sum;
     };
@@ -223,12 +363,14 @@ template<int S> void branch_supports(RatioEngine<S>& engine, Tree& t, double ll,
         // which is fitted once for a subtree.
         const int n = (int)engine.move.size();
         vector<Ascent<3>> move(n);
-        std::map<int, Ascent<1>> gap;
+        vector<Ascent<1>> gap((size_t)2 * g.E);
+        vector<uint8_t> gap_init((size_t)2 * g.E, 0);
         typename RatioEngine<S>::Pass p;
+        p.move.reserve(n);
         for (int k = 0; k < n; ++k) {
             const auto& c = engine.move[k];
             move[k].init({c.t[0], c.t[1], c.t[2]}, min_t);
-            gap[c.d].init({c.gap}, min_t);
+            if (!gap_init[c.d]) { gap[c.d].init({c.gap}, min_t); gap_init[c.d] = 1; }
             p.move.push_back(k);
         }
         while (!p.move.empty()) {

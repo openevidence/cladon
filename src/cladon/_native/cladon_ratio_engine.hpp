@@ -12,6 +12,10 @@
 // Fixed lane order and no fused operations: results depend neither on the instruction set nor on the number of threads.
 // =================================================================================================
 #include "cladon_pathml.hpp"
+#include "cladon_spectral.hpp"
+#ifdef CLADON_CUDA
+#include "cladon_cuda.hpp"
+#endif
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -99,7 +103,11 @@ struct Route {
 typedef float Floats __attribute__((vector_size(32), aligned(32)));
 typedef int32_t Ints __attribute__((vector_size(32), aligned(32)));
 
+// Shared by support generation and the matching transfer layout.
+inline constexpr int SUPPORT_DRAWS = 1112;
+
 template<int S> struct RatioEngine {
+    static constexpr size_t draws = SUPPORT_DRAWS;
     using F = Floats;
     using I = Ints;
     static constexpr int H = 2;               // vectors per block
@@ -179,6 +187,9 @@ template<int S> struct RatioEngine {
         }
     };
 
+#ifdef CLADON_CUDA
+    device::Backend<S> gpu;
+#endif
     const Data<S>& data;
     Graph g;
     vector<int> tu, tv;                       // topology the graph was built for
@@ -199,6 +210,9 @@ template<int S> struct RatioEngine {
     float min_lam = -1.0f;                    // most negative eigenvalue for small-rt Taylor switch
 
     explicit RatioEngine(const Data<S>& d) : data(d), tips((size_t)blocks() * d.n * W, S), U(MS), Ui(MS), Q(MS), modal(d.p, 0), weight(blocks()), arena(workers()) {
+#ifdef CLADON_CUDA
+        gpu.check_extent(*this);
+#endif
         for (int v = 0; v < d.n; ++v) for (int c = 0; c < d.p; ++c) tips[((size_t)(c / W) * d.n + v) * W + c % W] = std::min<uint8_t>(d.obs[(size_t)v * d.p + c], S);
     }
     int blocks() const { return (data.p + W - 1) / W; }
@@ -246,6 +260,10 @@ template<int S> struct RatioEngine {
         const int E = (int)t.edges.size();
         bool same = (int)tu.size() == E;
         for (int e = 0; same && e < E; ++e) same = t.edges[e].u == tu[e] && t.edges[e].v == tv[e];
+#ifdef CLADON_CUDA
+        gpu.ready = false;
+        if (!same) gpu.structure = false;
+#endif
         if (!same) {
             g.reset(t);
             set_order();
@@ -253,15 +271,20 @@ template<int S> struct RatioEngine {
             for (int e = 0; e < E; ++e) { tu[e] = t.edges[e].u; tv[e] = t.edges[e].v; }
         }
         for (int i = 0; i < S; ++i) {
-            double ui_sum = 0.0;
             for (int j = 0; j < S; ++j) {
                 U[i * L + j] = (float)m.eig.U[i * S + j];
                 Ui[i * L + j] = (float)m.eig.Uinv[i * S + j];
                 Q[i * L + j] = (float)m.Q[i * S + j];
-                ui_sum += m.eig.Uinv[i * S + j];
             }
-            U[i * L + S] = Q[i * L + S] = 0.0f;
-            Ui[i * L + S] = (float)ui_sum;
+            // Sequential binary32 row sums matching multiply(Ui/Q, [1..1]) bit-for-bit on masked/gap tips (CPU == CUDA)!
+            float ui_sum = Ui[i * L], q_sum = Q[i * L];
+            for (int j = 1; j < S; ++j) {
+                ui_sum += Ui[i * L + j];
+                q_sum  += Q[i * L + j];
+            }
+            U[i * L + S] = 0.0f;
+            Q[i * L + S] = q_sum;
+            Ui[i * L + S] = ui_sum;
         }
         for (int s = 0; s < S; ++s) { pi[s] = (float)m.pi[s]; exit[s] = (float)(-m.pi[s] * m.Q[s * S + s]); }
         min_lam = 0.0f;
@@ -418,6 +441,19 @@ template<int S> struct RatioEngine {
         else times(tmp, a[q.g.child[d][0]].f, a[q.g.child[d][1]].f);
         return tmp;
     }
+    CLADON_INLINE void near_end_hat(const RatioEngine& q, const Message* a, int d, F* raw, F* hat, int start) {
+        const int v = q.g.src[d];
+        if (v < q.g.n) {
+            int32_t st[W];
+            states(q, v, start, st);
+            float* o = reinterpret_cast<float*>(raw);
+            for (int s = 0; s < S; ++s) for (int j = 0; j < W; ++j) o[s * W + j] = (st[j] == s || st[j] == S) ? 1.0f : 0.0f;
+            pick(hat, q.Ui.data(), st);
+        } else {
+            times(raw, a[q.g.child[d][0]].f, a[q.g.child[d][1]].f);
+            multiply(hat, q.Ui.data(), raw);
+        }
+    }
     CLADON_INLINE void near_end_norm_hat(const RatioEngine& q, const Message* a, int d, F* raw, F* rk, F* hat, int start) {
         const int v = q.g.src[d];
         if (v < q.g.n) {
@@ -436,13 +472,9 @@ template<int S> struct RatioEngine {
     // exp(lambda_k t) and expm1(lambda_k t) for all eigenvalues: 2^n times a degree-six polynomial on [-ln 2 / 2, ln 2 / 2].
     CLADON_INLINE void decay(const RatioEngine& q, float t, F* e, F* less) {
         for (int k = 0; k < SV; ++k) {
-            F x = q.lam[k] * t;
-            const F lo = F{} - 87.0f;                       // smallest normal result
-            x = x > lo ? x : lo;
-            const F big = F{} + 12582912.0f;                // 1.5 * 2^23: adding it rounds to an integer
-            const F n = (x * 1.44269504f + big) - big;
-            const F r = (x - n * 0.693359375f) + n * 2.12194440e-4f;
-            const F q0 = r * (1.0f + r * (1.0f / 2 + r * (1.0f / 6 + r * (1.0f / 24 + r * (1.0f / 120 + r * (1.0f / 720))))));
+            F n, q0;
+            spectral::reduce(q.lam[k] * t, n, q0);
+            const F big = F{} + spectral::rounding_bias;
             const I m = (I)(n + big) - (I)big;
             const F w2 = (F)((m + 127) << 23);
             e[k] = (1.0f + q0) * w2;
@@ -482,7 +514,7 @@ template<int S> struct RatioEngine {
     // 3rd-order Lagrange remainder bound cbrt(6 * eps_f32), and expm1 spectral evaluation otherwise.
     CLADON_INLINE void flow(const RatioEngine& q, float r, float t, const F* raw, const F* hat, F* y, F* dy) {
         const float rt = r * t;
-        if (std::fabs(rt * q.min_lam) <= std::cbrt(6.0f * std::numeric_limits<float>::epsilon())) {
+        if (std::fabs(rt * q.min_lam) <= spectral::short_radius) {
             flow_taylor(q.Q.data(), r, t, reinterpret_cast<const float*>(raw), reinterpret_cast<float*>(y), dy ? reinterpret_cast<float*>(dy) : nullptr);
             return;
         }
@@ -554,6 +586,9 @@ template<int S> struct RatioEngine {
             behind(q, w, r, E, start, tmp);
             dot(post + r * H, inward(q, w, r, E - 1).f, tmp, q.pi);
         }
+        return finish_rates(q, start, post, modal, shift);
+    }
+    static double finish_rates(const RatioEngine& q, int start, F* post, uint8_t* modal, const I (&shift)[RATES][H]) {
         double ll = 0.0;
         for (int j = 0; j < W; ++j) {
             const int h = j / 8, l = j % 8;
@@ -644,6 +679,7 @@ template<int S> struct RatioEngine {
         return ll;
     }
 
+    template<bool NEED_DERIV = true>
     CLADON_INLINE void move_kernel(const RatioEngine& q, const Pass& p, int r, int start, const F* post, Arena& w) {
         const Message* a = w.msg.get();
         Message* ref = w.ref.get();                                       // everything but the moved subtree, along the path
@@ -661,12 +697,11 @@ template<int S> struct RatioEngine {
                 dot_pi(d_marg, raw_d, q.pi);
                 last = c.d; last_t = -1.0f;
             }
-            if (c.t[0] != last_t) { flow(q, rate, c.t[0], raw_d, hat_d, arm0, d_arm0); last_t = c.t[0]; }
+            if (c.t[0] != last_t) { flow(q, rate, c.t[0], raw_d, hat_d, arm0, NEED_DERIV ? d_arm0 : nullptr); last_t = c.t[0]; }
             if (!c.share) {                                               // leave the junction across the edge that closes the gap
                 const bool open = next_gap < p.gap.size() && p.gap[next_gap] == c.d;
                 F joint[S * H], d_gap[S * H], whole[H], rest[H], slope[H]{};
-                near_end(q, a, st[0][0], tmp, start);
-                multiply(hat, q.Ui.data(), tmp);
+                near_end_hat(q, a, st[0][0], tmp, hat, start);
                 flow(q, rate, c.gap, tmp, hat, ref[0].f, open ? d_gap : nullptr);
                 times(joint, a[c.a].f, a[c.b].f);
                 dot(whole, a[c.d].f, joint, q.pi);
@@ -704,10 +739,10 @@ template<int S> struct RatioEngine {
             F arm1[S * H], d_arm1[S * H], arm2[S * H], d_arm2[S * H], rest[H];
             dot(rest, here, a[c.z].f, q.pi);
             multiply(hat, q.Ui.data(), here);
-            flow(q, rate, c.t[1], here, hat, arm1, d_arm1);
+            flow(q, rate, c.t[1], here, hat, arm1, NEED_DERIV ? d_arm1 : nullptr);
             F kz[H]{};
             near_end_norm_hat(q, a, c.z, tmp, kz, hat, start);
-            flow(q, rate, c.t[2], tmp, hat, arm2, d_arm2);
+            flow(q, rate, c.t[2], tmp, hat, arm2, NEED_DERIV ? d_arm2 : nullptr);
             Sites<3>& o = w.moves.get()[k];
             for (int h = 0; h < H; ++h) {
                 const I alive = (rest[h] > F{}) & (pruned[h] > F{});
@@ -715,21 +750,32 @@ template<int S> struct RatioEngine {
                 I e = pruned_e[h] & alive; add_power(e, a[c.z].mul[h], alive);
                 I md{}, mz{}; add_power(md, rd_k[h], alive); add_power(mz, kz[h], alive); e -= (md + mz);
                 split(scale, e);
-                F v[4]{};
-                for (int s = 0; s < S; ++s) {
-                    const int i = s * H + h;
-                    const F edge = arm1[i] * arm2[i] * q.pi[s], stem = arm0[i] * q.pi[s];
-                    v[0] += arm0[i] * edge;
-                    v[1] += d_arm0[i] * edge;
-                    v[2] += d_arm1[i] * arm2[i] * stem;
-                    v[3] += arm1[i] * d_arm2[i] * stem;
+                if constexpr (NEED_DERIV) {
+                    F v[4]{};
+                    for (int s = 0; s < S; ++s) {
+                        const int i = s * H + h;
+                        const F edge = arm1[i] * arm2[i] * q.pi[s], stem = arm0[i] * q.pi[s];
+                        v[0] += arm0[i] * edge;
+                        v[1] += d_arm0[i] * edge;
+                        v[2] += d_arm1[i] * arm2[i] * stem;
+                        v[3] += arm1[i] * d_arm2[i] * stem;
+                    }
+                    F t; two_pow(e, t);
+                    for (int i = 0; i < 4; ++i) o.v[i][h] += (scale * v[i]) * t;
+                } else {
+                    F v0{};
+                    for (int s = 0; s < S; ++s) {
+                        const int i = s * H + h;
+                        v0 += arm0[i] * (arm1[i] * arm2[i] * q.pi[s]);
+                    }
+                    F t; two_pow(e, t);
+                    o.v[0][h] += (scale * v0) * t;
                 }
-                F t; two_pow(e, t);
-                for (int i = 0; i < 4; ++i) o.v[i][h] += (scale * v[i]) * t;
             }
         }
     }
 
+    template<bool NEED_DERIV = true>
     CLADON_INLINE void interchange_kernel_impl(const RatioEngine& q, const Pass& p, int r, int start, const F* post, Arena& w) {
         const Message* a = w.msg.get();
         const float rate = q.rate[r];
@@ -760,47 +806,64 @@ template<int S> struct RatioEngine {
             const int* at = PAIRS[c.which];                               // (A, B) at one end, (C, D) at the other
             F A[S * H], dA[S * H], B[S * H], dB[S * H], C[S * H], dC[S * H], D[S * H], dD[S * H];
             F left[S * H], right[S * H], h_[S * H], over[S * H], d_over[S * H], back[S * H];
-            flow(q, rate, c.t[at[0]], raws[at[0]], hat[at[0]], A, dA);
-            flow(q, rate, c.t[at[1]], raws[at[1]], hat[at[1]], B, dB);
-            flow(q, rate, c.t[at[2]], raws[at[2]], hat[at[2]], C, dC);
-            flow(q, rate, c.t[at[3]], raws[at[3]], hat[at[3]], D, dD);
+            flow(q, rate, c.t[at[0]], raws[at[0]], hat[at[0]], A, NEED_DERIV ? dA : nullptr);
+            flow(q, rate, c.t[at[1]], raws[at[1]], hat[at[1]], B, NEED_DERIV ? dB : nullptr);
+            flow(q, rate, c.t[at[2]], raws[at[2]], hat[at[2]], C, NEED_DERIV ? dC : nullptr);
+            flow(q, rate, c.t[at[3]], raws[at[3]], hat[at[3]], D, NEED_DERIV ? dD : nullptr);
             times(left, A, B);
             times(right, C, D);
             F kr[H], kl[H]; normalize(right, kr);
             multiply(h_, q.Ui.data(), right);
-            flow(q, rate, c.t[4], right, h_, over, d_over);               // right end seen from the left, across the inner branch
-            F lf[S * H]; std::copy_n(left, S * H, lf); normalize(lf, kl);
-            multiply(h_, q.Ui.data(), lf);
-            flow(q, rate, c.t[4], lf, h_, back, nullptr);
+            flow(q, rate, c.t[4], right, h_, over, NEED_DERIV ? d_over : nullptr);
             Sites<5>& o = w.swaps.get()[k];
-            for (int h = 0; h < H; ++h) {
-                F v[6]{};
-                for (int s = 0; s < S; ++s) {
-                    const int i = s * H + h;
-                    const F pl = over[i] * q.pi[s], pr = back[i] * q.pi[s];
-                    v[0] += left[i] * pl;
-                    v[1 + at[0]] += dA[i] * B[i] * pl;
-                    v[1 + at[1]] += A[i] * dB[i] * pl;
-                    v[1 + at[2]] += dC[i] * D[i] * pr;
-                    v[1 + at[3]] += C[i] * dD[i] * pr;
-                    v[5] += left[i] * d_over[i] * q.pi[s];
+            if constexpr (NEED_DERIV) {
+                F lf[S * H]; std::copy_n(left, S * H, lf); normalize(lf, kl);
+                multiply(h_, q.Ui.data(), lf);
+                flow(q, rate, c.t[4], lf, h_, back, nullptr);
+                for (int h = 0; h < H; ++h) {
+                    F v[6]{};
+                    for (int s = 0; s < S; ++s) {
+                        const int i = s * H + h;
+                        const F pl = over[i] * q.pi[s], pr = back[i] * q.pi[s];
+                        v[0] += left[i] * pl;
+                        v[1 + at[0]] += dA[i] * B[i] * pl;
+                        v[1 + at[1]] += A[i] * dB[i] * pl;
+                        v[1 + at[2]] += dC[i] * D[i] * pr;
+                        v[1 + at[3]] += C[i] * dD[i] * pr;
+                        v[5] += left[i] * d_over[i] * q.pi[s];
+                    }
+                    const I all = (I{} - 1); I er{}, el{}; add_power(er, kr[h], all); add_power(el, kl[h], all);
+                    F t, u; two_pow(sum_e[h] - er, t); two_pow(sum_e[h] - el, u);
+                    for (int i = 0; i < 6; ++i) { const bool far = i == 1 + at[2] || i == 1 + at[3]; o.v[i][h] += (scale[h] * v[i]) * (far ? u : t); }
                 }
-                const I all = (I{} - 1); I er{}, el{}; add_power(er, kr[h], all); add_power(el, kl[h], all);
-                F t, u; two_pow(sum_e[h] - er, t); two_pow(sum_e[h] - el, u);
-                for (int i = 0; i < 6; ++i) { const bool far = i == 1 + at[2] || i == 1 + at[3]; o.v[i][h] += (scale[h] * v[i]) * (far ? u : t); }
+            } else {
+                (void)kl; (void)back;
+                for (int h = 0; h < H; ++h) {
+                    F v0{};
+                    for (int s = 0; s < S; ++s) {
+                        const int i = s * H + h;
+                        v0 += left[i] * (over[i] * q.pi[s]);
+                    }
+                    const I all = (I{} - 1); I er{}; add_power(er, kr[h], all);
+                    F t; two_pow(sum_e[h] - er, t);
+                    o.v[0][h] += (scale[h] * v0) * t;
+                }
             }
         }
     }
 
+    template<bool NEED_DERIV = true>
     CLADON_WIDE __attribute__((noinline)) void interchange_wide(const RatioEngine& q, const Pass& p, int r, int start, const F* post, Arena& w) {
-        interchange_kernel_impl(q, p, r, start, post, w);
+        interchange_kernel_impl<NEED_DERIV>(q, p, r, start, post, w);
     }
+    template<bool NEED_DERIV = true>
     static __attribute__((noinline)) void interchange_base(const RatioEngine& q, const Pass& p, int r, int start, const F* post, Arena& w) {
-        interchange_kernel_impl(q, p, r, start, post, w);
+        interchange_kernel_impl<NEED_DERIV>(q, p, r, start, post, w);
     }
+    template<bool NEED_DERIV = true>
     CLADON_INLINE void interchange_kernel(const RatioEngine& q, const Pass& p, int r, int start, const F* post, Arena& w) {
-        if (wide_cpu()) interchange_wide(q, p, r, start, post, w);
-        else interchange_base(q, p, r, start, post, w);
+        if (wide_cpu()) interchange_wide<NEED_DERIV>(q, p, r, start, post, w);
+        else interchange_base<NEED_DERIV>(q, p, r, start, post, w);
     }
 
     CLADON_INLINE void patch_kernel(const RatioEngine& q, const vector<Patch>& patch, int start, const F* post, Arena& w, double* gain) {
@@ -818,8 +881,9 @@ template<int S> struct RatioEngine {
                 for (size_t j = 0; j < p.join.size(); ++j) {
                     for (int i = 0; i < 2; ++i) {
                         const int in = p.join[j].in[i];
-                        const F* own = in >= 0 ? near_end(q, a, in, tmp, start) : part[~in].f;
-                        multiply(hat, q.Ui.data(), own);
+                        const F* own = tmp;
+                        if (in >= 0) near_end_hat(q, a, in, tmp, hat, start);
+                        else { own = part[~in].f; multiply(hat, q.Ui.data(), own); }
                         flow(q, q.rate[r], p.join[j].t[i], own, hat, side[i], nullptr);
                     }
                     if (j + 1 == p.join.size()) { dot(other, side[0], side[1], q.pi); break; }
@@ -869,8 +933,8 @@ template<int S> struct RatioEngine {
         std::fill_n(w.gaps.get(), p.gap.size(), Sites<1>{});
         for (int r = 0; r < RATES; ++r) {
             sweep(q, w.msg.get(), r, start);
-            move_kernel(q, p, r, start, post, w);
-            interchange_kernel(q, p, r, start, post, w);
+            move_kernel<true>(q, p, r, start, post, w);
+            interchange_kernel<true>(q, p, r, start, post, w);
         }
         for (size_t k = 0; k < p.move.size(); ++k) close<3>(q, w.moves.get()[k], start, w.m.get()[k]);
         for (size_t k = 0; k < p.swap.size(); ++k) close<5>(q, w.swaps.get()[k], start, w.s.get()[k]);
@@ -883,8 +947,8 @@ template<int S> struct RatioEngine {
         std::fill_n(w.swaps.get(), p.swap.size(), Sites<5>{});
         for (int r = 0; r < RATES; ++r) {
             sweep(q, w.msg.get(), r, start);
-            move_kernel(q, p, r, start, post, w);
-            interchange_kernel(q, p, r, start, post, w);
+            move_kernel<false>(q, p, r, start, post, w);
+            interchange_kernel<false>(q, p, r, start, post, w);
         }
         auto put = [&](const F* v) {
             for (int j = 0; j < W && start + j < q.data.p; ++j) {
@@ -952,6 +1016,9 @@ template<int S> struct RatioEngine {
     // ---------------------------------------------------------------------------------------------
     // Refreshes the posterior rate weights and the most probable rate category of every pattern; returns log L(tree).
     double posterior() {
+#ifdef CLADON_CUDA
+        return gpu.posterior(*this);
+#else
         const int nt = blocks();
         const auto run = wide_cpu() ? rate_wide : rate_base;
         vector<double> part(nt, 0.0);
@@ -963,11 +1030,31 @@ template<int S> struct RatioEngine {
             for (int c = 0; c < nt; ++c) part[c] = run(*this, w, c * W, weight.get()[c].v, modal.data());
         }
         return std::accumulate(part.begin(), part.end(), 0.0);
+#endif
     }
 
     // log L(tree) and the statistics that branch lengths and rate shape are fitted with; with `all` also those for the exchangeabilities.
     double eval(const Tree& t, const Model<S>& m, Stats<S>& z, bool all) {
         set(t, m);
+#ifdef CLADON_CUDA
+        if (!all || S == 4) {
+            z.ll = gpu.posterior(*this, true, all);
+            require(std::isfinite(z.ll), "nonfinite likelihood");
+            const auto& stat = gpu.sums;
+            if (all) z.accumulate(t, m, stat);
+            else {
+                z.branch.resize(g.E);
+                for (int e = 0; e < g.E; ++e) for (int r = 0; r < RATES; ++r) {
+                    const auto i = ((size_t)e * RATES + r) * 2;
+                    const double T = t.edges[e].length * m.rate[r];
+                    auto& y = z.branch[e][r];
+                    y.haz = T * stat[i + 1];
+                    y.num = y.haz + T * stat[i];
+                }
+            }
+            return z.ll;
+        }
+#endif
         const int nt = blocks(), n = g.E * RATES;
         const size_t cells = all ? (size_t)n * S * S : 0;
         const auto run = wide_cpu() ? slope_wide : slope_base;
@@ -1030,28 +1117,101 @@ template<int S> struct RatioEngine {
             from = to;
         } while (from < p.move.size());
     }
+    struct SubChunk { Pass part; size_t m0 = 0, s0 = 0, g0 = 0; };
+    vector<SubChunk> split_pass_chunks(const Pass& p, int nt) const {
+        const int nw = workers();
+        int target_chunks = (nt > 0 && nt < 2 * nw && p.move.size() >= 128) ? std::min(8, (4 * nw + nt - 1) / nt) : 1;
+        if (target_chunks <= 1) {
+            SubChunk sc; sc.part.move = p.move; sc.part.swap = p.swap; sc.part.gap = p.gap;
+            return {sc};
+        }
+        vector<size_t> bounds = {0};
+        for (size_t k = 1; k < p.move.size(); ++k)
+            if (move[p.move[k]].d != move[p.move[k - 1]].d) bounds.push_back(k);
+        bounds.push_back(p.move.size());
+        const int n_sub = (int)bounds.size() - 1;
+        target_chunks = std::min(target_chunks, std::max(1, n_sub));
+        if (target_chunks <= 1) {
+            SubChunk sc; sc.part.move = p.move; sc.part.swap = p.swap; sc.part.gap = p.gap;
+            return {sc};
+        }
+        vector<SubChunk> out;
+        out.reserve(target_chunks);
+        size_t g_idx = 0, cur_b = 0;
+        for (int ch = 0; ch < target_chunks && cur_b < (size_t)n_sub; ++ch) {
+            const size_t rem_moves = p.move.size() - bounds[cur_b];
+            const size_t goal = bounds[cur_b] + (rem_moves + (target_chunks - ch) - 1) / (target_chunks - ch);
+            size_t nxt_b = cur_b + 1;
+            while (nxt_b < (size_t)n_sub && bounds[nxt_b] < goal) ++nxt_b;
+            SubChunk sc;
+            sc.m0 = bounds[cur_b];
+            sc.part.move.assign(p.move.begin() + bounds[cur_b], p.move.begin() + bounds[nxt_b]);
+            if (ch == 0) { sc.s0 = 0; sc.part.swap = p.swap; } else sc.s0 = p.swap.size();
+            sc.g0 = g_idx;
+            const int max_d = move[sc.part.move.back()].d;
+            while (g_idx < p.gap.size() && p.gap[g_idx] <= max_d) sc.part.gap.push_back(p.gap[g_idx++]);
+            out.push_back(std::move(sc));
+            cur_b = nxt_b;
+        }
+        return out;
+    }
+
     void evaluate(Pass& p) {
         link(p.move);
+        const size_t nm = p.move.size(), ns = p.swap.size(), ng = p.gap.size();
+        p.m.assign(nm, {});
+        p.s.assign(ns, {});
+        p.g.assign(ng, {});
+#ifdef CLADON_CUDA
+        gpu.run(*this, p, nullptr);
+#else
         const int nt = blocks();
         const auto fn = wide_cpu() ? pass_wide : pass_base;
-        p.m.assign(p.move.size(), {});
-        p.s.assign(p.swap.size(), {});
-        p.g.assign(p.gap.size(), {});
-        #pragma omp parallel
-        {
-            Arena& w = arena[worker()];
-            w.size(*this, p);
-            #pragma omp for schedule(static, 1) ordered
-            for (int c = 0; c < nt; ++c) {
-                fn(*this, p, c * W, weight.get()[c].v, w);
-                #pragma omp ordered
-                {
-                    for (size_t j = 0; j < p.m.size(); ++j) p.m[j].add(w.m.get()[j]);
-                    for (size_t j = 0; j < p.s.size(); ++j) p.s[j].add(w.s.get()[j]);
-                    for (size_t j = 0; j < p.g.size(); ++j) p.g[j].add(w.g.get()[j]);
+        const auto chunks = split_pass_chunks(p, nt);
+        const int nch = (int)chunks.size();
+        if (nch <= 1) {
+            #pragma omp parallel
+            {
+                Arena& w = arena[worker()];
+                w.size(*this, p);
+                #pragma omp for schedule(static, 1) ordered
+                for (int c = 0; c < nt; ++c) {
+                    fn(*this, p, c * W, weight.get()[c].v, w);
+                    #pragma omp ordered
+                    {
+                        for (size_t j = 0; j < nm; ++j) p.m[j].add(w.m.get()[j]);
+                        for (size_t j = 0; j < ns; ++j) p.s[j].add(w.s.get()[j]);
+                        for (size_t j = 0; j < ng; ++j) p.g[j].add(w.g.get()[j]);
+                    }
                 }
             }
+        } else {
+            vector<Info<3>> bm((size_t)nt * nm);
+            vector<Info<5>> bs((size_t)nt * ns);
+            vector<Info<1>> bg((size_t)nt * ng);
+            const int n_tasks = nt * nch;
+            #pragma omp parallel
+            {
+                Arena& w = arena[worker()];
+                #pragma omp for schedule(dynamic, 1)
+                for (int tid = 0; tid < n_tasks; ++tid) {
+                    const int c = tid / nch, ch = tid % nch;
+                    const auto& sc = chunks[ch];
+                    w.size(*this, sc.part);
+                    fn(*this, sc.part, c * W, weight.get()[c].v, w);
+                    std::copy_n(w.m.get(), sc.part.move.size(), bm.data() + (size_t)c * nm + sc.m0);
+                    if (!sc.part.swap.empty()) std::copy_n(w.s.get(), sc.part.swap.size(), bs.data() + (size_t)c * ns + sc.s0);
+                    if (!sc.part.gap.empty())  std::copy_n(w.g.get(), sc.part.gap.size(),  bg.data() + (size_t)c * ng + sc.g0);
+                }
+                #pragma omp for schedule(static) nowait
+                for (size_t j = 0; j < nm; ++j) for (int c = 0; c < nt; ++c) p.m[j].add(bm[(size_t)c * nm + j]);
+                #pragma omp for schedule(static) nowait
+                for (size_t j = 0; j < ns; ++j) for (int c = 0; c < nt; ++c) p.s[j].add(bs[(size_t)c * ns + j]);
+                #pragma omp for schedule(static)
+                for (size_t j = 0; j < ng; ++j) for (int c = 0; c < nt; ++c) p.g[j].add(bg[(size_t)c * ng + j]);
+            }
         }
+#endif
         auto bad_ll = [](double v) { return std::isnan(v) || (std::isinf(v) && v > 0.0); };
         for (const auto& x : p.m) if (bad_ll(x.ll)) throw std::runtime_error("RatioEngine::evaluate: non-finite move log-likelihood");
         for (const auto& x : p.s) if (bad_ll(x.ll)) throw std::runtime_error("RatioEngine::evaluate: non-finite interchange log-likelihood");
@@ -1063,15 +1223,38 @@ template<int S> struct RatioEngine {
         check_order(p);
         link(p.move);
         p.gap.clear();
+#ifdef CLADON_CUDA
+        gpu.run(*this, p, row);
+#else
         const auto fn = wide_cpu() ? site_wide : site_base;
         const int nt = blocks();
-        #pragma omp parallel
-        {
-            Arena& w = arena[worker()];
-            w.size(*this, p);
-            #pragma omp for schedule(static)
-            for (int c = 0; c < nt; ++c) fn(*this, p, c * W, weight.get()[c].v, w, row);
+        const auto chunks = split_pass_chunks(p, nt);
+        const int nch = (int)chunks.size();
+        if (nch <= 1) {
+            #pragma omp parallel
+            {
+                Arena& w = arena[worker()];
+                w.size(*this, p);
+                #pragma omp for schedule(static)
+                for (int c = 0; c < nt; ++c) fn(*this, p, c * W, weight.get()[c].v, w, row);
+            }
+        } else {
+            const int n_tasks = nt * nch;
+            const size_t ns = p.swap.size();
+            #pragma omp parallel
+            {
+                Arena& w = arena[worker()];
+                #pragma omp for schedule(dynamic, 1)
+                for (int tid = 0; tid < n_tasks; ++tid) {
+                    const int c = tid / nch, ch = tid % nch;
+                    const auto& sc = chunks[ch];
+                    w.size(*this, sc.part);
+                    float* dst_row = (ch == 0) ? row : (row + (ns + sc.m0) * (size_t)data.p);
+                    fn(*this, sc.part, c * W, weight.get()[c].v, w, dst_row);
+                }
+            }
         }
+#endif
         const size_t n_vals = (p.swap.size() + p.move.size()) * (size_t)data.p;
         for (size_t i = 0; i < n_vals; ++i)
             if (!std::isfinite(row[i])) throw std::runtime_error("RatioEngine::sites: non-finite site log-ratio");

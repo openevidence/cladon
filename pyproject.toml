@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cladon"
-version = "1.12.0"
+version = "1.13.0"
 description = "Structure-aware multiple sequence alignment and phylogenetic tree inference with no dataset-specific tuning"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -38,4 +38,4 @@ cladon = "cladon.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-cladon = ["_native/*.hpp", "_native/*.cpp", "_native/libcladon_native*", "data/*.npz", "data/*.cldn", "data/*.pt"]
+cladon = ["_native/*.hpp", "_native/*.cpp", "_native/*.cu", "_native/libcladon_native*", "data/*.npz", "data/*.cldn", "data/*.pt"]

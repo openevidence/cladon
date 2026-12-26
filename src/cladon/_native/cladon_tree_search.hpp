@@ -410,6 +410,40 @@ template<int S> struct TreeSearch {
         }
         double gain(const int* saved) const { double x = 0.0; for (int r = 0; r < RATES; ++r) x += worth[r] * saved[r]; return x; }
         double square(const int* differ) const { double x = 0.0; for (int r = 0; r < RATES; ++r) x += worth[r] * worth[r] * differ[r]; return x; }
+        // Treat the union test as simultaneous upper bounds on savings and
+        // lower bounds on losses. With U,V the gain and second moment at
+        // that corner, a gain decrease d allows the second moment to grow
+        // by at most max(worth)*d. Maximize U-d+z sqrt(V+max(worth)*d).
+        struct Ceiling {
+            int prefix[RATES];
+            double score;
+            bool below(const vector<Offer>& front) const {
+                if (score < 0.0 && *std::max_element(prefix, prefix + RATES) <= 0) return true;
+                for (const auto& v : front) if (score < v.key[RATES]) {
+                    bool dominates = true;
+                    for (int i = 0; i < RATES; ++i) dominates &= prefix[i] <= v.key[i];
+                    if (dominates) return true;
+                }
+                return false;
+            }
+        };
+        Ceiling ceiling(const typename Kernels::Bound& b, double z, int sites) const {
+            int net[RATES], differ[RATES], prefix = 0;
+            Ceiling c;
+            for (int r = 0; r < RATES; ++r) {
+                net[r] = b.saved[r] - b.lost[r];
+                differ[r] = b.saved[r] + b.lost[r];
+                c.prefix[r] = prefix += net[r];
+            }
+            const double W = *std::max_element(worth.begin(), worth.end());
+            const double U = gain(net), V = square(differ);
+            const double sd = std::sqrt(V);
+            c.score = U + (sd >= z * W / 2 ? z * sd : z * z * W / 4 + V / W);
+            // Keep near-ties on the full scan; use a scale for the *absolute*
+            // error, since the gain can be arbitrarily close to cancellation.
+            c.score += std::sqrt(std::numeric_limits<double>::epsilon()) * (1 + z) * std::max(W, 1.0) * sites;
+            return c;
+        }
         // True if no edge in a part of the tree can save changes in the slowest classes or be better within `most` standard errors. The
         // forecast grows with every site saved and, once its error is large enough, falls with every site lost, so the most sites that
         // can be saved against the fewest that must be lost decide.
@@ -464,7 +498,11 @@ template<int S> struct TreeSearch {
                 else std::erase_if(best, [&](const Offer& x) { return near(g, x.z); });
                 if (!movable(g, d)) continue;
                 const Forecast f = forecast(t, m, d);
-                auto skip = [&](int y, auto&& bound) { return (!all && !touched[y]) || f.hopeless(bound()); };
+                auto skip = [&](int y, auto&& bound) {
+                    if (!all && !touched[y]) return true;
+                    const auto b = bound();
+                    return f.hopeless(b) || f.ceiling(b, f.most, data.m).below(best);
+                };
                 Kernels::scan(fitch, site, RATES, d, mem, skip, [&](const typename Kernels::Hit& h) {
                     if (!all && !near(g, h.z)) return;
                     array<double, RATES + 1> key;
@@ -510,10 +548,23 @@ template<int S> struct TreeSearch {
                 const Forecast f = forecast(t, m, d);
                 const double cut = std::min(f.most, z_cut);
                 pool.clear();
-                auto skip = [&](int, auto&& bound) { return f.hopeless(bound()); };
+                auto skip = [&](int, auto&& bound) {
+                    const double z = pool.size() == cap ? std::min(cut, std::max(0.0, pool.front().first)) : cut;
+                    const auto b = bound();
+                    return f.hopeless(b) || f.ceiling(b, z, data.m).score < 0.0;
+                };
                 Kernels::scan(fitch, site, RATES, d, mem, skip, [&](const typename Kernels::Hit& h) {
                     const double sum = f.gain(h.gain), sd = std::sqrt(std::max(0.0, f.square(h.diff) - sum * sum / data.m));
-                    if (sum + cut * sd >= 0.0) pool.emplace_back(sd > 0.0 ? -sum / sd : 0.0, h.z);
+                    if (sum + cut * sd >= 0.0) {
+                        const Place p(sd > 0.0 ? -sum / sd : 0.0, h.z);
+                        if (pool.size() == cap) {
+                            if (!(p < pool.front())) return;
+                            std::pop_heap(pool.begin(), pool.end());
+                            pool.pop_back();
+                        }
+                        pool.push_back(p);
+                        std::push_heap(pool.begin(), pool.end());
+                    }
                 });
                 const size_t keep = std::min(cap, pool.size());
                 const auto end = pool.begin() + keep;
@@ -918,10 +969,7 @@ template<int S> struct TreeSearch {
             for (int k = from; k < from + size; ++k) (k < swaps ? p.swap : p.move).push_back(k < swaps ? k : k - swaps);
             vector<float> x((size_t)size * P);
             engine.sites(p, x.data());
-            #pragma omp parallel for schedule(static)
-            for (int k = 0; k < size; ++k)
-                for (int c = 0; c < P; ++c)
-                    for (int b = 0; b < BATCH; ++b) won[(size_t)(from + k) * BATCH + b] += count[(size_t)c * BATCH + b] * x[(size_t)k * P + c];
+            resample_gemm_full<BATCH, false>(x.data(), P, count.data(), won.data() + (size_t)from * BATCH, size, P);
         }
         return won;
     }

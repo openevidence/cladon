@@ -1,6 +1,7 @@
 """Unified CLADON v1.2.0 structure-aware MSA & phylogenetic tree engine (C++20/OpenMP + optional CUDA)."""
 from __future__ import annotations
 import ctypes
+import functools
 import hashlib
 import math
 import os
@@ -128,6 +129,25 @@ def _load_native():
     lib.cladon_phylo_get_newick.restype = ctypes.c_char_p
 
     _LIB = lib
+    return lib
+
+
+def _load_cuda_tree():
+    """The optional local build exposes exactly the CPU tree ABI."""
+    from .build_native import tree_library
+
+    path = tree_library()
+    return _cuda_symbols(path) if path.is_file() else None
+
+
+@functools.lru_cache(maxsize=1)
+def _cuda_symbols(path):
+    lib = ctypes.CDLL(str(path))
+    cpu = _load_native()
+    for symbol in ("cladon_infer_tree", "cladon_phylo_get_newick"):
+        fn, reference = getattr(lib, symbol), getattr(cpu, symbol)
+        fn.argtypes = reference.argtypes
+        fn.restype = reference.restype
     return lib
 
 
@@ -1617,7 +1637,7 @@ class Cladon:
             cg = np.ascontiguousarray(np.clip(col_gamma, 0.1, 1.0), dtype=np.float64)
 
         c_names = (ctypes.c_char_p * N)(*[nm.encode("utf-8") for nm in canon_names])
-        rc = self.lib.cladon_infer_tree(
+        tree_args = (
             N, M, S_dim,
             _p_u8(aln_u8), _p_f64(cg), _p_i32(col_struct_cls), _p_f64(dist_init),
             len(cand_names), _p_i32(cand_extra),
@@ -1629,12 +1649,21 @@ class Cladon:
             1 if collapse_polytomies else 0,
             float(min_support_collapse),
         )
+        lib = self.lib
+        if N >= 3 and not use_indel_model and not use_c20_model and (self.device == "cuda" or (self.device == "auto" and N * M >= 16384)):
+            lib = _load_cuda_tree() or lib
+        rc = lib.cladon_infer_tree(*tree_args)
+        if rc == 2 and lib is not self.lib:
+            # Unsupported hardware or an allocation failure. Recompute from
+            # the original alignment; never switch out a failed estimator.
+            lib = self.lib
+            rc = lib.cladon_infer_tree(*tree_args)
         if rc != 0:
             raise RuntimeError("Native CLADON tree inference failed")
 
         stats4 = np.zeros(4, dtype=np.float64)
         counts7 = np.zeros(7, dtype=np.int32)
-        nwk_b = self.lib.cladon_phylo_get_newick(_p_f64(stats4), _p_i32(counts7))
+        nwk_b = lib.cladon_phylo_get_newick(_p_f64(stats4), _p_i32(counts7))
         nwk = nwk_b.decode("utf-8")
         sel_idx = int(counts7[4])
         sel_model = cand_names[sel_idx] if 0 <= sel_idx < len(cand_names) else cand_names[0]
@@ -1667,6 +1696,7 @@ class Cladon:
                 "used_indel": int(counts7[3]),
                 "n_rate_categories": used_R,
                 "tree_scaling_path": t_path,
+                "tree_device": "cuda" if lib is not self.lib else "cpu",
             },
         )
 

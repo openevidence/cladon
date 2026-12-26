@@ -4,7 +4,7 @@ import argparse
 import json
 import sys
 from .engine import Cladon
-from .build_native import build_native
+from .build_native import build_cuda_tree, build_native
 
 
 def main(argv=None) -> int:
@@ -34,6 +34,7 @@ def main(argv=None) -> int:
     p_tr.add_argument("input", help="Input aligned FASTA file")
     p_tr.add_argument("-o", "--output", required=True, help="Output Newick treefile")
     p_tr.add_argument("--alphabet", choices=["auto", "protein", "dna", "rna"], default="auto")
+    p_tr.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto", help="Use the optional CUDA tree library if built and available")
     p_tr.add_argument("--collapse-polytomies", action="store_true", help="Collapse unsupported branches to polytomies")
     p_tr.add_argument("--indel", action="store_true", help="Enable column-order-invariant auxiliary binary indel channel (default: gaps treated as missing data)")
     p_tr.add_argument("--no-indel", action="store_true", help="Disable internal run-length-conserved indel model")
@@ -50,11 +51,16 @@ def main(argv=None) -> int:
     p_run.add_argument("--stats-json", default=None, help="Optional JSON path for combined statistics")
 
     p_bld = sub.add_parser("build-native", help="Compile the native C++20/OpenMP library on this machine")
-    p_bld.add_argument("--portable", action="store_true", help="Compile without -march=native")
+    builders = p_bld.add_mutually_exclusive_group()
+    builders.add_argument("--cuda-tree", action="store_true", help="Build the optional CUDA tree library instead (Linux with nvcc)")
+    builders.add_argument("--portable", action="store_true", help="Compile without -march=native")
 
     args = parser.parse_args(argv)
     if args.cmd == "build-native":
-        build_native(portable=args.portable, verbose=True)
+        if args.cuda_tree:
+            build_cuda_tree()
+        else:
+            build_native(portable=args.portable, verbose=True)
         return 0
 
     if args.cmd == "align":
@@ -73,7 +79,7 @@ def main(argv=None) -> int:
         return 0
 
     if args.cmd == "tree":
-        cl = Cladon()
+        cl = Cladon(device=args.device)
         tr = cl.infer_tree(args.input, alphabet=args.alphabet, use_indel_model=bool(getattr(args, 'indel', False) and not args.no_indel),
                            use_c20_model=args.c20, collapse_polytomies=args.collapse_polytomies)
         with open(args.output, "w") as f:

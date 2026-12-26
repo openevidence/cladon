@@ -664,6 +664,12 @@ int cladon_run_msa(
                     cache_em[idx] = 1;
                     cache_bytes += need;
                 }
+            } else if (cells > 4000000ULL && ch_active[2]) {
+                size_t need = (size_t)(lens[edges[e].first] + lens[edges[e].second]) * 10ULL * sizeof(float);
+                if (cache_bytes + need <= MAX_EM_CACHE_BYTES) {
+                    cache_em[idx] = 1;
+                    cache_bytes += need;
+                }
             }
         }
         #pragma omp parallel for schedule(dynamic)
@@ -776,6 +782,21 @@ int cladon_run_msa(
                     qpssm_flat ? (qpssm_flat + (size_t)su * 20) : nullptr,
                     qpssm_flat ? (qpssm_flat + (size_t)sv * 20) : nullptr,
                     A_dim, D_emb, ch_active[2], ch_active[3], false, local_sh
+                );
+                sh_ptr = &local_sh;
+            }
+        } else if (ch_active[2]) {
+            if (em_slot[e] >= 0 && em_shared[em_slot[e]].has_tiled_sink) {
+                sh_ptr = &em_shared[em_slot[e]];
+            } else {
+                build_shared_edge_channels(
+                    Lu, Lv,
+                    zperp_f32 ? (zperp_f32 + (size_t)su * D_emb) : nullptr,
+                    zperp_f32 ? (zperp_f32 + (size_t)sv * D_emb) : nullptr,
+                    zperp_f16 ? (zperp_f16 + (size_t)su * D_emb) : nullptr,
+                    zperp_f16 ? (zperp_f16 + (size_t)sv * D_emb) : nullptr,
+                    nullptr, nullptr,
+                    A_dim, D_emb, true, false, false, local_sh
                 );
                 sh_ptr = &local_sh;
             }
@@ -1613,6 +1634,10 @@ int cladon_infer_tree(
         g_last_phylo.used_pathml = 1;
         g_last_phylo.used_R = 4;
         return 0;
+#ifdef CLADON_CUDA
+    } catch (const cladon::pathml::device::Unavailable&) {
+        return 2;  // allow the caller to use the CPU implementation instead
+#endif
     } catch (const std::exception&) {
         return 1;
     }

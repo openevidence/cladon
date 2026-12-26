@@ -571,6 +571,8 @@ struct SharedEdgeChannels {
     int L1 = 0, L2 = 0;
     std::vector<float> s_emb;   // [L1 * L2] unshifted 0.5*(z_row + z_col), or empty
     std::vector<float> s_pssm;  // [L1 * L2] log Soding co-emission, or empty
+    StridedJacobiSinkhornEBA tiled_sink; // O(L1 + L2) cached exact tiled duals + w_evt for L1*L2 > 4M
+    bool has_tiled_sink = false;
 };
 
 // LG stationary frequencies for Soding (2005) PSSM co-emission kernel
@@ -842,18 +844,27 @@ static void build_shared_edge_channels(
 ) {
     out.L1 = L1; out.L2 = L2;
     out.s_emb.clear(); out.s_pssm.clear();
+    out.has_tiled_sink = false;
     if (L1 <= 0 || L2 <= 0) return;
     auto idx2 = [&](int j) -> int { return rev_seq2 ? (L2 - 1 - j) : j; };
+    const bool is_full = ((size_t)L1 * (size_t)L2 <= 4000000ULL);
 
     bool has_emb = (want_emb && D_emb > 0 && ((zp_f32_1 && zp_f32_2) || (zp_f16_1 && zp_f16_2)));
     if (has_emb) {
         std::vector<float> E1((size_t)L1 * D_emb), E2((size_t)L2 * D_emb);
         for (int i = 0; i < L1; ++i) read_unit_emb_row(zp_f32_1, zp_f16_1, i, D_emb, E1.data() + (size_t)i * D_emb);
         for (int j = 0; j < L2; ++j) read_unit_emb_row(zp_f32_2, zp_f16_2, idx2(j), D_emb, E2.data() + (size_t)j * D_emb);
-        out.s_emb.resize((size_t)L1 * L2);
-        msa_gemm_nt(E1.data(), E2.data(), out.s_emb.data(), L1, L2, D_emb);
-        out.w_emb_evt = sym_jacobi_sinkhorn1_eba(out.s_emb.data(), L1, L2);
+        if (is_full) {
+            out.s_emb.resize((size_t)L1 * L2);
+            msa_gemm_nt(E1.data(), E2.data(), out.s_emb.data(), L1, L2, D_emb);
+            out.w_emb_evt = sym_jacobi_sinkhorn1_eba(out.s_emb.data(), L1, L2);
+        } else {
+            out.tiled_sink.init(E1.data(), L1, E2.data(), L2, D_emb);
+            out.w_emb_evt = out.tiled_sink.w_evt;
+            out.has_tiled_sink = true;
+        }
     }
+    if (!is_full) return;
 
     if (want_pssm && qp_1 && qp_2 && A_dim == 20) {
         std::vector<float> Vp((size_t)L2 * 20);
@@ -955,9 +966,11 @@ static void compute_multichannel_scores_banded(
         }
     }
 
+    const bool use_shared_tiled = (!full && shared && shared->has_tiled_sink && shared->L1 == L1 && shared->L2 == L2 && w_emb > 0.0f && D_emb > 0);
     bool has_emb = (w_emb > 0.0f && D_emb > 0 && (use_shared_emb || (zp_f32_1 && zp_f32_2) || (zp_f16_1 && zp_f16_2)));
-    std::vector<float> E1, E2, rmu, rinv, cmu, cinv;
+    std::vector<float> E1, E2;
     StridedJacobiSinkhornEBA strided_sink;
+    const StridedJacobiSinkhornEBA* active_sink = &strided_sink;
     if (use_shared_emb) {
         const float we_sh = w_emb * shared->w_emb_evt;
         for (size_t idx = 0; idx < (size_t)L1 * L2; ++idx) {
@@ -969,21 +982,24 @@ static void compute_multichannel_scores_banded(
         for (int i = 0; i < L1; ++i) read_unit_emb_row(zp_f32_1, zp_f16_1, i, D_emb, E1.data() + (size_t)i * D_emb);
         for (int j = 0; j < L2; ++j) read_unit_emb_row(zp_f32_2, zp_f16_2, idx2(j), D_emb, E2.data() + (size_t)j * D_emb);
 
-        rmu.resize(L1); rinv.resize(L1); cmu.resize(L2); cinv.resize(L2);
         if (full) {
-            // Exact bidirectional row/column Z-score over full matrix
             std::vector<float> C_tmp((size_t)L1 * L2);
             msa_gemm_nt(E1.data(), E2.data(), C_tmp.data(), L1, L2, D_emb);
             const float we_f = w_emb * sym_jacobi_sinkhorn1_eba(C_tmp.data(), L1, L2);
             for (size_t idx = 0; idx < (size_t)L1 * L2; ++idx) out.vals[idx] = we_f * (C_tmp[idx] + emb_shift);
         } else {
-            strided_sink.init(E1.data(), L1, E2.data(), L2, D_emb);
-            const float we_st = w_emb * strided_sink.w_evt;
+            if (use_shared_tiled) {
+                active_sink = &shared->tiled_sink;
+            } else {
+                strided_sink.init(E1.data(), L1, E2.data(), L2, D_emb);
+                active_sink = &strided_sink;
+            }
+            const float we_st = w_emb * active_sink->w_evt;
             for (int i = 0; i < L1; ++i) {
                 float* srow = out.vals.data() + out.row_off[i];
                 int lo = out.jlo[i], hi = out.jhi[i];
                 for (int j = lo; j <= hi; ++j) {
-                    srow[j - lo] = we_st * (strided_sink.eval(E1.data(), E2.data(), D_emb, i, j) + emb_shift);
+                    srow[j - lo] = we_st * (active_sink->eval(E1.data(), E2.data(), D_emb, i, j) + emb_shift);
                 }
             }
         }
@@ -1035,7 +1051,7 @@ static void compute_multichannel_scores_banded(
                 } else {
                     float sc = score_pair_channels(i, j);
                     if (has_emb) {
-                        sc += (w_emb * strided_sink.w_evt) * (strided_sink.eval(E1.data(), E2.data(), D_emb, i, j) + emb_shift);
+                        sc += (w_emb * active_sink->w_evt) * (active_sink->eval(E1.data(), E2.data(), D_emb, i, j) + emb_shift);
                     }
                     ka_samp.push_back((double)sc);
                 }

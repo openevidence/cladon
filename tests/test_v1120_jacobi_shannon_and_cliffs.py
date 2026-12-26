@@ -1,3 +1,4 @@
+import platform
 import ctypes
 import os
 import subprocess
@@ -296,7 +297,7 @@ int main() {
         exe = os.path.join(td, "chk")
         open(src, "w").write(cpp)
         subprocess.run(
-            ["g++", "-O3", "-std=c++20", "-fopenmp", "-ffp-contract=off", "-I", nat, src, "-o", exe],
+            ["g++", "-O3", "-std=c++20", "-fopenmp", "-ffp-contract=off", *(["-march=x86-64"] if platform.machine() in ("x86_64", "AMD64") else []), "-I", nat, src, "-o", exe],
             check=True, capture_output=True, text=True,
         )
         subprocess.run([exe], check=True, capture_output=True, text=True)
