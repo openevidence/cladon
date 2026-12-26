@@ -117,7 +117,11 @@ template<int S> struct RatioEngine {
     static constexpr int SV = (S + 7) / 8;    // vectors that hold one value per state
 
     struct Message { F f[S * H]; F mul[H]; }; // values and the power of two they were multiplied by
-    struct Weights { F v[RATES * H]; };       // posterior probability of every rate at every site of a block
+    struct Weights {
+        F v[RATES * H];        // posterior probability of every rate at every site of a block
+        F p_val[RATES * H];    // normalized mantissa of posterior probability (avoids float32 underflow in patch_kernel)
+        I p_exp[RATES * H];    // exact base-2 exponent of posterior probability
+    };
 
     // A pruned subtree d placed on edge z: free lengths are the moved branch and the two halves of z. a, b: messages that meet at
     // the vacated junction; the edge that closes this gap has length `gap`. path: offset of the (edge, side input) steps from the
@@ -144,6 +148,7 @@ template<int S> struct RatioEngine {
         vector<Info<1>> g;
     };
     template<int D> struct Sites { F v[D + 1][H]; };  // likelihood ratio of every site and its derivatives
+    struct PatchAcc { F v[RATES][H]; I e[RATES][H]; }; // per-rate mantissa and exact base-2 exponent for patch gains
     struct Slope {                                    // d log L / dT and mean exit rate of one edge and rate, summed over sites
         double d = 0.0, h = 0.0;
         void add(const Slope& o) { d += o.d; h += o.h; }
@@ -163,7 +168,7 @@ template<int S> struct RatioEngine {
         AlignedArray<Sites<3>> moves;
         AlignedArray<Sites<5>> swaps;
         AlignedArray<Sites<1>> gaps;
-        AlignedArray<Sites<0>> ratios;
+        AlignedArray<PatchAcc> ratios;
         AlignedArray<Info<3>> m;
         AlignedArray<Info<5>> s;
         AlignedArray<Info<1>> g;
@@ -576,8 +581,9 @@ template<int S> struct RatioEngine {
     }
 
     // Posterior weight of every rate at every site; returns the block's log likelihood. The last piece of the first rate stays in the arena.
-    CLADON_INLINE double rate_kernel(const RatioEngine& q, Arena& w, int start, F* post, uint8_t* modal) {
+    CLADON_INLINE double rate_kernel(const RatioEngine& q, Arena& w, int start, Weights& wt, uint8_t* modal) {
         const int E = q.g.E;
+        F* post = wt.v;
         F tmp[S * H];
         I shift[RATES][H];
         for (int r = RATES - 1; r >= 0; --r) {
@@ -594,15 +600,30 @@ template<int S> struct RatioEngine {
             const int h = j / 8, l = j % 8;
             int low = std::numeric_limits<int>::max();
             for (int r = 0; r < RATES; ++r) if (post[r * H + h][l] > 0.0f) low = std::min(low, (int)shift[r][h][l]);
-            double sum = 0.0, v[RATES];
+            double sum = 0.0, v[RATES], raw[RATES];
             for (int r = 0; r < RATES; ++r) {
                 const double x = post[r * H + h][l];
+                raw[r] = x;
                 v[r] = x > 0.0 ? std::ldexp(x, low - (int)shift[r][h][l]) : 0.0;
                 sum += v[r];
             }
             int top = 0;
             for (int r = 0; r < RATES; ++r) {
-                post[r * H + h][l] = sum > 0.0 ? (float)(v[r] / sum) : 0.0f;
+                if (std::isnan(raw[r])) {
+                    post[r * H + h][l] = (float)raw[r];
+                    wt.p_val[r * H + h][l] = (float)raw[r];
+                    wt.p_exp[r * H + h][l] = 0;
+                } else if (raw[r] > 0.0 && sum > 0.0) {
+                    post[r * H + h][l] = (float)(v[r] / sum);
+                    int ef = 0;
+                    const double fm = std::frexp(raw[r] / sum, &ef);
+                    wt.p_val[r * H + h][l] = (float)fm;
+                    wt.p_exp[r * H + h][l] = (low - (int)shift[r][h][l]) + ef;
+                } else {
+                    post[r * H + h][l] = 0.0f;
+                    wt.p_val[r * H + h][l] = 0.0f;
+                    wt.p_exp[r * H + h][l] = 0;
+                }
                 if (v[r] > v[top]) top = r;
             }
             const int c = start + j;
@@ -614,9 +635,10 @@ template<int S> struct RatioEngine {
     }
 
     // joint: also the expected products of the likelihoods of the states at both ends of every edge, S x S for every edge and rate.
-    CLADON_INLINE double slope_kernel(const RatioEngine& q, int start, Arena& w, F* post, uint8_t* modal, bool joint) {
+    CLADON_INLINE double slope_kernel(const RatioEngine& q, int start, Arena& w, Weights& wt, uint8_t* modal, bool joint) {
         const int E = q.g.E, last = (E - 1) / PIECE * PIECE;
-        const double ll = rate_kernel(q, w, start, post, modal);
+        const double ll = rate_kernel(q, w, start, wt, modal);
+        const F* post = wt.v;
         F count[H];
         for (int j = 0; j < W; ++j) count[j / 8][j % 8] = start + j < q.data.p ? (float)q.data.weight[start + j] : 0.0f;
         for (int r = 0; r < RATES; ++r)
@@ -866,10 +888,9 @@ template<int S> struct RatioEngine {
         else interchange_base<NEED_DERIV>(q, p, r, start, post, w);
     }
 
-    CLADON_INLINE void patch_kernel(const RatioEngine& q, const vector<Patch>& patch, int start, const F* post, Arena& w, double* gain) {
+    CLADON_INLINE void patch_kernel(const RatioEngine& q, const vector<Patch>& patch, int start, const Weights& wt, Arena& w, double* gain) {
         Message *a = w.msg.get(), *part = w.ref.get();
-        Sites<0>* ratio = w.ratios.get();
-        std::fill_n(ratio, patch.size(), Sites<0>{});
+        PatchAcc* ratio = w.ratios.get();
         F tmp[S * H], hat[S * H], side[2][S * H]{}, whole[H]{}, other[H]{};
         for (int r = 0; r < RATES; ++r) {
             sweep(q, a, r, start);
@@ -892,20 +913,49 @@ template<int S> struct RatioEngine {
                     for (int h = 0; h < H; ++h) power[h] -= ((I)part[j].mul[h] >> 23) - 127;
                 }
                 for (int h = 0; h < H; ++h) {
-                    const I alive = (whole[h] > F{}) & (post[r * H + h] > F{});
-                    const I low = I{} - 126, high = I{} + 120;
-                    const I e = power[h] > low ? (power[h] < high ? power[h] : high) : low;
-                    ratio[k].v[0][h] += alive ? post[r * H + h] * other[h] / whole[h] * (F)((e + 127) << 23) : F{};
+                    const F pv = wt.p_val[r * H + h];
+                    const I pe = wt.p_exp[r * H + h];
+                    const I nan_lane = (other[h] != other[h]) | (whole[h] != whole[h]) | (pv != pv);
+                    const I alive = (whole[h] > F{}) & (pv > F{}) & (other[h] > F{}) & ~nan_lane;
+                    F p_r = alive ? pv : F{};
+                    F o_r = alive ? other[h] : F{};
+                    F w_r = alive ? whole[h] : (F{} + 1.0f);
+                    I e = (power[h] + pe) & alive, ew{};
+                    split(p_r, e);
+                    split(o_r, e);
+                    split(w_r, ew);
+                    e -= ew;
+                    ratio[k].v[r][h] = nan_lane ? (F{} + std::numeric_limits<float>::quiet_NaN()) : (alive ? (p_r * o_r) / w_r : F{});
+                    ratio[k].e[r][h] = e;
                 }
             }
         }
         for (size_t k = 0; k < patch.size(); ++k) {
             gain[k] = 0.0;
             for (int j = 0; j < W && start + j < q.data.p; ++j) {
-                const float val = ratio[k].v[0][j / 8][j % 8];
-                if (std::isnan(val)) gain[k] = std::numeric_limits<double>::quiet_NaN();
-                else if (std::isinf(val) && val > 0.0f) gain[k] += q.data.weight[start + j] * std::log((double)std::numeric_limits<float>::max());
-                else gain[k] += q.data.weight[start + j] * std::log((double)(val > std::numeric_limits<float>::min() ? val : std::numeric_limits<float>::min()));
+                const int h = j / 8, l = j % 8;
+                bool any_nan = false, any_inf = false, any_pos = false;
+                int top = std::numeric_limits<int>::min();
+                for (int r = 0; r < RATES; ++r) {
+                    const float vr = ratio[k].v[r][h][l];
+                    if (std::isnan(vr)) { any_nan = true; break; }
+                    if (std::isinf(vr) && vr > 0.0f) { any_inf = true; continue; }
+                    if (vr > 0.0f) {
+                        const int er = (int)ratio[k].e[r][h][l];
+                        if (!any_pos || er > top) { top = er; any_pos = true; }
+                    }
+                }
+                if (any_nan) gain[k] = std::numeric_limits<double>::quiet_NaN();
+                else if (any_inf) gain[k] += q.data.weight[start + j] * std::log((double)std::numeric_limits<float>::max());
+                else if (!any_pos) gain[k] += q.data.weight[start + j] * std::log((double)std::numeric_limits<float>::min());
+                else {
+                    double sum = 0.0;
+                    for (int r = 0; r < RATES; ++r) {
+                        const double x = ratio[k].v[r][h][l];
+                        if (x > 0.0) sum += std::ldexp(x, (int)ratio[k].e[r][h][l] - top);
+                    }
+                    gain[k] += q.data.weight[start + j] * (std::log(sum) + top * 0.693147180559945309417);
+                }
             }
         }
     }
@@ -997,10 +1047,10 @@ template<int S> struct RatioEngine {
     }
 
     // The same source compiled for two instruction sets.
-    CLADON_WIDE double rate_wide(const RatioEngine& q, Arena& w, int start, F* post, uint8_t* modal) { return rate_kernel(q, w, start, post, modal); }
-    static double rate_base(const RatioEngine& q, Arena& w, int start, F* post, uint8_t* modal) { return rate_kernel(q, w, start, post, modal); }
-    CLADON_WIDE double slope_wide(const RatioEngine& q, int start, Arena& w, F* post, uint8_t* modal, bool joint) { return slope_kernel(q, start, w, post, modal, joint); }
-    static double slope_base(const RatioEngine& q, int start, Arena& w, F* post, uint8_t* modal, bool joint) { return slope_kernel(q, start, w, post, modal, joint); }
+    CLADON_WIDE double rate_wide(const RatioEngine& q, Arena& w, int start, Weights& wt, uint8_t* modal) { return rate_kernel(q, w, start, wt, modal); }
+    static double rate_base(const RatioEngine& q, Arena& w, int start, Weights& wt, uint8_t* modal) { return rate_kernel(q, w, start, wt, modal); }
+    CLADON_WIDE double slope_wide(const RatioEngine& q, int start, Arena& w, Weights& wt, uint8_t* modal, bool joint) { return slope_kernel(q, start, w, wt, modal, joint); }
+    static double slope_base(const RatioEngine& q, int start, Arena& w, Weights& wt, uint8_t* modal, bool joint) { return slope_kernel(q, start, w, wt, modal, joint); }
     CLADON_WIDE void site_wide(const RatioEngine& q, const Pass& p, int start, const F* post, Arena& w, float* row) { site_kernel(q, p, start, post, w, row); }
     static void site_base(const RatioEngine& q, const Pass& p, int start, const F* post, Arena& w, float* row) { site_kernel(q, p, start, post, w, row); }
     CLADON_WIDE void slope_at_zero_wide(const RatioEngine& q, const vector<int>& edges, int start, const F* post, Arena& w, float* row) { slope_at_zero_kernel(q, edges, start, post, w, row); }
@@ -1008,8 +1058,8 @@ template<int S> struct RatioEngine {
     CLADON_WIDE void pass_wide(const RatioEngine& q, const Pass& p, int start, const F* post, Arena& w) { pass_kernel(q, p, start, post, w); }
     static void pass_base(const RatioEngine& q, const Pass& p, int start, const F* post, Arena& w) { pass_kernel(q, p, start, post, w); }
 
-    CLADON_WIDE void patch_wide(const RatioEngine& q, const vector<Patch>& patch, int start, const F* post, Arena& w, double* gain) { patch_kernel(q, patch, start, post, w, gain); }
-    static void patch_base(const RatioEngine& q, const vector<Patch>& patch, int start, const F* post, Arena& w, double* gain) { patch_kernel(q, patch, start, post, w, gain); }
+    CLADON_WIDE void patch_wide(const RatioEngine& q, const vector<Patch>& patch, int start, const Weights& wt, Arena& w, double* gain) { patch_kernel(q, patch, start, wt, w, gain); }
+    static void patch_base(const RatioEngine& q, const vector<Patch>& patch, int start, const Weights& wt, Arena& w, double* gain) { patch_kernel(q, patch, start, wt, w, gain); }
 
     // ---------------------------------------------------------------------------------------------
     // Whole alignment. Block results are added in block order, so sums do not depend on the number of threads.
@@ -1027,7 +1077,7 @@ template<int S> struct RatioEngine {
             Arena& w = arena[worker()];
             w.pieces(*this);
             #pragma omp for schedule(static, 1)
-            for (int c = 0; c < nt; ++c) part[c] = run(*this, w, c * W, weight.get()[c].v, modal.data());
+            for (int c = 0; c < nt; ++c) part[c] = run(*this, w, c * W, weight.get()[c], modal.data());
         }
         return std::accumulate(part.begin(), part.end(), 0.0);
 #endif
@@ -1068,7 +1118,7 @@ template<int S> struct RatioEngine {
             w.joint.size(cells);
             #pragma omp for schedule(static, 1) ordered
             for (int c = 0; c < nt; ++c) {
-                part[c] = run(*this, c * W, w, weight.get()[c].v, modal.data(), all);
+                part[c] = run(*this, c * W, w, weight.get()[c], modal.data(), all);
                 #pragma omp ordered
                 {
                     for (int j = 0; j < n; ++j) sum[j].add(w.slope.get()[j]);
@@ -1291,7 +1341,7 @@ template<int S> struct RatioEngine {
             w.ref.size(most);
             w.ratios.size(patch.size());
             #pragma omp for schedule(static, 1)
-            for (int c = 0; c < nt; ++c) fn(*this, patch, c * W, weight.get()[c].v, w, part.data() + (size_t)c * patch.size());
+            for (int c = 0; c < nt; ++c) fn(*this, patch, c * W, weight.get()[c], w, part.data() + (size_t)c * patch.size());
         }
         for (int c = 0; c < nt; ++c) for (size_t k = 0; k < patch.size(); ++k) sum[k] += part[(size_t)c * patch.size() + k];
         for (double v : sum) if (std::isnan(v) || (std::isinf(v) && v > 0.0)) throw std::runtime_error("RatioEngine::gains: non-finite patch gain");
