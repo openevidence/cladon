@@ -107,7 +107,7 @@ template<int S> LOCAL void times(Column<S>& a, const Column<S>& b) {
 template<int S> struct Lane {
     const View<S>& v;
     int r, j;
-    LOCAL float weight() const { return v.posterior[(j / 16 * 4 + r) * 16 + j % 16]; }
+    LOCAL float weight() const { return v.posterior[((size_t)(j / 16) * 4 + r) * 16 + j % 16]; }
     LOCAL float* data(const Arc& a, int column) const {
         return v.message + a.position + (size_t)r * (S + 1) * a.pitch + column;
     }
@@ -469,7 +469,7 @@ template<int S> __global__ void sum_scale(View<S> v, const int* inward, int *pow
         Column<S> z;
         total += exponent(a.complete(inward[i], z));
     }
-    atomicAdd(power_sum + r * v.p + j, total);
+    atomicAdd(power_sum + (size_t)r * v.p + j, total);
 }
 template<int S> __global__ void root_values(View<S> v, float* prob) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
@@ -478,7 +478,7 @@ template<int S> __global__ void root_values(View<S> v, float* prob) {
         const Lane<S> a{v, r, j};
         Column<S> top;
         a.complete(1, top);
-        prob[r * v.p + j] = dot(top, a.raw(0), v.model->pi);
+        prob[(size_t)r * v.p + j] = dot(top, a.raw(0), v.model->pi);
     }
 }
 template<int S> void root(View<S> v, const int* inward, int* scale, float* prob) {

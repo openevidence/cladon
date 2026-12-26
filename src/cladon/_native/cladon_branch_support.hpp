@@ -21,8 +21,8 @@ namespace cladon {
 namespace pathml {
 
 // How often every site pattern occurs in each resampled alignment, for a window of patterns.
-// Pure OpenMP-free AVX2+FMA 8-row x [bp0..bp1) micro-kernel:
-// Keeping `#pragma omp parallel for` OUTSIDE `CLADON_WIDE` prevents GCC from outlining `_omp_fn` without `target("avx2,fma")`!
+// Pure OpenMP-free AVX2 (zero-FMA) 8-row x [bp0..bp1) micro-kernel:
+// Keeping `#pragma omp parallel for` OUTSIDE `CLADON_WIDE` prevents GCC from outlining `_omp_fn` without `target("avx2,popcnt")`!
 template<int NCOLS, bool ACCUMULATE>
 CLADON_INLINE void resample_panel_8x16_impl(
     const float* __restrict X, int ldX, const float* __restrict T_full, float* __restrict Y,
@@ -50,8 +50,8 @@ CLADON_INLINE void resample_panel_8x16_impl(
                 std::memcpy(&a60, Y+(size_t)(k0+6)*NCOLS+bv*8, 32); std::memcpy(&a61, Y+(size_t)(k0+6)*NCOLS+(bv+1)*8, 32);
                 std::memcpy(&a70, Y+(size_t)(k0+7)*NCOLS+bv*8, 32); std::memcpy(&a71, Y+(size_t)(k0+7)*NCOLS+(bv+1)*8, 32);
             }
-            const float* tp = T_full + bv * 8;
-            for (int c = 0; c < width; ++c, tp += NCOLS) {
+            for (int c = 0; c < width; ++c) {
+                const float* tp = T_full + (size_t)c * NCOLS + bv * 8;
                 Floats t0, t1;
                 std::memcpy(&t0, tp, 32);
                 std::memcpy(&t1, tp + 8, 32);
@@ -82,8 +82,8 @@ CLADON_INLINE void resample_panel_8x16_impl(
                 std::memcpy(&a4, Y+(size_t)(k0+4)*NCOLS+bv*8, 32); std::memcpy(&a5, Y+(size_t)(k0+5)*NCOLS+bv*8, 32);
                 std::memcpy(&a6, Y+(size_t)(k0+6)*NCOLS+bv*8, 32); std::memcpy(&a7, Y+(size_t)(k0+7)*NCOLS+bv*8, 32);
             }
-            const float* tp = T_full + bv * 8;
-            for (int c = 0; c < width; ++c, tp += NCOLS) {
+            for (int c = 0; c < width; ++c) {
+                const float* tp = T_full + (size_t)c * NCOLS + bv * 8;
                 Floats t0; std::memcpy(&t0, tp, 32);
                 a0 += t0 * x0[c]; a1 += t0 * x1[c]; a2 += t0 * x2[c]; a3 += t0 * x3[c];
                 a4 += t0 * x4[c]; a5 += t0 * x5[c]; a6 += t0 * x6[c]; a7 += t0 * x7[c];

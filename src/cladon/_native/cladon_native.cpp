@@ -665,14 +665,14 @@ int cladon_run_msa(
                     cache_bytes += need;
                 }
             } else if (cells > 4000000ULL && ch_active[2]) {
-                size_t need = (size_t)(lens[edges[e].first] + lens[edges[e].second]) * 10ULL * sizeof(float);
+                size_t need = ((size_t)lens[edges[e].first] + (size_t)lens[edges[e].second]) * (size_t)(D_emb + 10) * sizeof(float);
                 if (cache_bytes + need <= MAX_EM_CACHE_BYTES) {
                     cache_em[idx] = 1;
                     cache_bytes += need;
                 }
             }
         }
-        #pragma omp parallel for schedule(dynamic)
+        #pragma omp parallel for schedule(dynamic) if (em_edges.size() > 1)
         for (size_t idx = 0; idx < em_edges.size(); ++idx) {
             int e = em_edges[idx];
             int u = edges[e].first, v = edges[e].second;
@@ -695,7 +695,7 @@ int cladon_run_msa(
         int max_em = 3;
         for (int em_it = 0; em_it < max_em; ++em_it) {
             double mm = 0, mg1 = 0, g1g1 = 0, g1m = 0, mg2 = 0, g2g2 = 0, g2m = 0;
-            #pragma omp parallel for schedule(dynamic) reduction(+:mm,mg1,g1g1,g1m,mg2,g2g2,g2m)
+            #pragma omp parallel for schedule(dynamic) reduction(+:mm,mg1,g1g1,g1m,mg2,g2g2,g2m) if (em_edges.size() > 1)
             for (size_t idx = 0; idx < em_edges.size(); ++idx) {
                 int e = em_edges[idx];
                 int u = edges[e].first, v = edges[e].second;
@@ -756,7 +756,7 @@ int cladon_run_msa(
     const int tb_near = t_to_bin(t_near_mi);
     const int tb_far  = t_to_bin(t_far_mi);
 
-    #pragma omp parallel for schedule(dynamic) reduction(+:sum_beta)
+    #pragma omp parallel for schedule(dynamic) reduction(+:sum_beta) if (n_edges > 1)
     for (int e = 0; e < n_edges; ++e) {
         int u = edges[e].first, v = edges[e].second;
         int Lu = lens[u], Lv = lens[v];
@@ -1216,46 +1216,87 @@ int cladon_run_msa(
                 S_prof.L1 = M1; S_prof.L2 = M2;
                 S_prof.is_full = full;
                 S_prof.jlo = C_band.jlo; S_prof.jhi = C_band.jhi; S_prof.row_off = C_band.row_off;
-                S_prof.vals.resize(C_band.vals.size(), 0.0f);
+                S_prof.vals.assign(C_band.vals.size(), 0.0f);
 
-                #pragma omp parallel for schedule(static) if (S_prof.vals.size() > 16384)
-                for (int m1 = 0; m1 < M1; ++m1) {
-                    int lo = S_prof.jlo[m1], hi = S_prof.jhi[m1];
-                    float* srow = S_prof.vals.data() + S_prof.row_off[m1];
-                    const float* s1 = A.prof_seq.data() + (size_t)m1 * A_dim;
-                    const float* q1 = q3di_flat ? (A.prof_3di.data() + (size_t)m1 * 20) : nullptr;
-                    const float* z1 = embA.empty() ? nullptr : (embA.data() + (size_t)m1 * D_emb);
-                    for (int m2 = lo; m2 <= hi; ++m2) {
-                        const float* s2 = B.prof_seq.data() + (size_t)m2 * A_dim;
-                        float d_seq = 0.0f;
-                        for (int a = 0; a < A_dim; ++a) {
-                            float sa = s1[a]; if (sa < 1e-6f) continue;
-                            const float* mr = Mseq_mid + (size_t)a * A_dim;
+                // Factored Bilinear Profile-Profile Scoring:
+                // Precompute V_seq[m2, a] = (Mseq_mid * s2)[a] and V_3di[m2, a] = (M3_mid * q2)[a] ONCE (O(M2 * A^2)),
+                // reducing O(M1 * M2 * A^2) -> O(M1 * M2 * A) and running full matrices through tiled msa_gemm_nt!
+                std::vector<float> S1_c((size_t)M1 * A_dim, 0.0f), V2_seq((size_t)M2 * A_dim, 0.0f);
+                for (size_t k = 0; k < S1_c.size(); ++k) { float v = A.prof_seq[k]; S1_c[k] = (v >= 1e-6f) ? v : 0.0f; }
+                for (int m2 = 0; m2 < M2; ++m2) {
+                    const float* s2 = B.prof_seq.data() + (size_t)m2 * A_dim;
+                    float* v2 = V2_seq.data() + (size_t)m2 * A_dim;
+                    for (int a = 0; a < A_dim; ++a) {
+                        const float* mr = Mseq_mid + (size_t)a * A_dim;
+                        float acc = 0.0f;
+                        for (int b = 0; b < A_dim; ++b) acc += mr[b] * s2[b];
+                        v2[a] = acc;
+                    }
+                }
+                const bool use_p3 = (q3di_flat != nullptr && M3_mid != nullptr);
+                std::vector<float> Q1_c, V2_3di;
+                if (use_p3) {
+                    Q1_c.assign((size_t)M1 * 20, 0.0f); V2_3di.assign((size_t)M2 * 20, 0.0f);
+                    for (size_t k = 0; k < Q1_c.size(); ++k) { float v = A.prof_3di[k]; Q1_c[k] = (v >= 1e-6f) ? v : 0.0f; }
+                    for (int m2 = 0; m2 < M2; ++m2) {
+                        const float* q2 = B.prof_3di.data() + (size_t)m2 * 20;
+                        float* v2 = V2_3di.data() + (size_t)m2 * 20;
+                        for (int a = 0; a < 20; ++a) {
+                            const float* mr = M3_mid + (size_t)a * 20;
                             float acc = 0.0f;
-                            for (int b = 0; b < A_dim; ++b) acc += mr[b] * s2[b];
-                            d_seq += sa * acc;
+                            for (int b = 0; b < 20; ++b) acc += mr[b] * q2[b];
+                            v2[a] = acc;
                         }
-                        float sc = std::log(std::max(d_seq, 1e-6f));
-                        if (q1 && M3_mid) {
-                            const float* q2 = B.prof_3di.data() + (size_t)m2 * 20;
-                            float d3 = 0.0f;
-                            for (int a = 0; a < 20; ++a) {
-                                float qa = q1[a]; if (qa < 1e-6f) continue;
-                                const float* mr = M3_mid + (size_t)a * 20;
-                                float acc = 0.0f;
-                                for (int b = 0; b < 20; ++b) acc += mr[b] * q2[b];
-                                d3 += qa * acc;
+                    }
+                }
+                if (full) {
+                    const size_t TOT = (size_t)M1 * M2;
+                    static thread_local std::vector<float> p_tmp;
+                    if (p_tmp.size() < TOT) p_tmp.resize(TOT);
+                    msa_gemm_nt(S1_c.data(), V2_seq.data(), p_tmp.data(), M1, M2, A_dim);
+                    float* __restrict sv = S_prof.vals.data();
+                    const float* __restrict tv = p_tmp.data();
+                    for (size_t k = 0; k < TOT; ++k) sv[k] = std::log(std::max(tv[k], 1e-6f));
+                    if (use_p3) {
+                        msa_gemm_nt(Q1_c.data(), V2_3di.data(), p_tmp.data(), M1, M2, 20);
+                        for (size_t k = 0; k < TOT; ++k) sv[k] += std::log(std::max(tv[k], 1e-6f));
+                    }
+                    if (!embA.empty()) {
+                        msa_gemm_nt(embA.data(), embB.data(), p_tmp.data(), M1, M2, D_emb);
+                        #pragma omp simd
+                        for (size_t k = 0; k < TOT; ++k) sv[k] += ew2 * tv[k];
+                    }
+                    trim_tl_vec(p_tmp);
+                } else {
+                    #pragma omp parallel for schedule(static) if (S_prof.vals.size() > 16384)
+                    for (int m1 = 0; m1 < M1; ++m1) {
+                        int lo = S_prof.jlo[m1], hi = S_prof.jhi[m1];
+                        float* srow = S_prof.vals.data() + S_prof.row_off[m1];
+                        const float* s1 = S1_c.data() + (size_t)m1 * A_dim;
+                        const float* q1 = use_p3 ? (Q1_c.data() + (size_t)m1 * 20) : nullptr;
+                        const float* z1 = embA.empty() ? nullptr : (embA.data() + (size_t)m1 * D_emb);
+                        for (int m2 = lo; m2 <= hi; ++m2) {
+                            const float* v2s = V2_seq.data() + (size_t)m2 * A_dim;
+                            float d_seq = 0.0f;
+                            #pragma omp simd reduction(+:d_seq)
+                            for (int a = 0; a < A_dim; ++a) d_seq += s1[a] * v2s[a];
+                            float sc = std::log(std::max(d_seq, 1e-6f));
+                            if (q1) {
+                                const float* v2q = V2_3di.data() + (size_t)m2 * 20;
+                                float d3 = 0.0f;
+                                #pragma omp simd reduction(+:d3)
+                                for (int a = 0; a < 20; ++a) d3 += q1[a] * v2q[a];
+                                sc += std::log(std::max(d3, 1e-6f));
                             }
-                            sc += std::log(std::max(d3, 1e-6f));
+                            if (z1) {
+                                const float* z2 = embB.data() + (size_t)m2 * D_emb;
+                                float dot = 0.0f;
+                                #pragma omp simd reduction(+:dot)
+                                for (int d = 0; d < D_emb; ++d) dot += z1[d] * z2[d];
+                                sc += ew2 * dot;
+                            }
+                            srow[m2 - lo] = sc;
                         }
-                        if (z1) {
-                            const float* z2 = embB.data() + (size_t)m2 * D_emb;
-                            float dot = 0.0f;
-                            #pragma omp simd reduction(+:dot)
-                            for (int d = 0; d < D_emb; ++d) dot += z1[d] * z2[d];
-                            sc += ew2 * dot;
-                        }
-                        srow[m2 - lo] = sc;
                     }
                 }
                 // Shift-invariant exponential-tilt centering (eliminates anisotropic cosine offset & beta_p clamp)
@@ -1289,7 +1330,8 @@ int cladon_run_msa(
 
                 // Banded 5-state Viterbi over exact C_band geometry (O(M * W) RAM & time!)
                 const size_t b_cells = S_prof.vals.size();
-                std::vector<uint8_t> tbM(b_cells, 0), tbI1(b_cells, 0), tbD1(b_cells, 0), tbI2(b_cells, 0), tbD2(b_cells, 0);
+                static thread_local std::vector<uint16_t> tb_pack;
+                if (tb_pack.size() < b_cells) tb_pack.resize(b_cells);
                 std::vector<float> pM(M2 + 1, NINF), pI1(M2 + 1, NINF), pD1(M2 + 1, NINF), pI2(M2 + 1, NINF), pD2(M2 + 1, NINF);
                 std::vector<float> cM(M2 + 1, NINF), cI1(M2 + 1, NINF), cD1(M2 + 1, NINF), cI2(M2 + 1, NINF), cD2(M2 + 1, NINF);
                 pM[0] = 0.0f;
@@ -1310,17 +1352,17 @@ int cladon_run_msa(
                         float v2 = pD1[j - 1] + l1me1; if (v2 > v0) { v0 = v2; st_m = 2; }
                         float v3 = pI2[j - 1] + l1me2; if (v3 > v0) { v0 = v3; st_m = 3; }
                         float v4 = pD2[j - 1] + l1me2; if (v4 > v0) { v0 = v4; st_m = 4; }
-                        cM[j] = v0 + srow[j - 1 - lo]; tbM[idx] = st_m;
-
+                        cM[j] = v0 + srow[j - 1 - lo];
+                        uint16_t pk = (uint16_t)st_m;
                         float im1 = pM[j] + ld1, ii1 = pI1[j] + le1;
-                        if (im1 >= ii1) { cI1[j] = im1; tbI1[idx] = 0; } else { cI1[j] = ii1; tbI1[idx] = 1; }
+                        if (im1 >= ii1) { cI1[j] = im1; } else { cI1[j] = ii1; pk |= (1u << 3); }
                         float im2 = pM[j] + ld2, ii2 = pI2[j] + le2;
-                        if (im2 >= ii2) { cI2[j] = im2; tbI2[idx] = 0; } else { cI2[j] = ii2; tbI2[idx] = 3; }
-
+                        if (im2 >= ii2) { cI2[j] = im2; } else { cI2[j] = ii2; pk |= (3u << 9); }
                         float dm1 = cM[j - 1] + ld1, dd1 = cD1[j - 1] + le1;
-                        if (dm1 >= dd1) { cD1[j] = dm1; tbD1[idx] = 0; } else { cD1[j] = dd1; tbD1[idx] = 2; }
+                        if (dm1 >= dd1) { cD1[j] = dm1; } else { cD1[j] = dd1; pk |= (2u << 6); }
                         float dm2 = cM[j - 1] + ld2, dd2 = cD2[j - 1] + le2;
-                        if (dm2 >= dd2) { cD2[j] = dm2; tbD2[idx] = 0; } else { cD2[j] = dd2; tbD2[idx] = 4; }
+                        if (dm2 >= dd2) { cD2[j] = dm2; } else { cD2[j] = dd2; pk |= (4u << 12); }
+                        tb_pack[idx] = pk;
                     }
                     // Reset previous row's active band cells to NINF before swap so out-of-band reads stay NINF!
                     if (i > 1) {
@@ -1346,20 +1388,22 @@ int cladon_run_msa(
                         continue;
                     }
                     size_t idx = S_prof.row_off[ci - 1] + (size_t)(cj - 1 - lo);
+                    const uint16_t pk = tb_pack[idx];
                     if (cur_st == 0) {
                         C_band.vals[idx] += wp_prof;
-                        cur_st = tbM[idx];
+                        cur_st = (int)(pk & 7u);
                         ci--; cj--;
                     } else if (cur_st == 1) {
-                        cur_st = tbI1[idx]; ci--;
+                        cur_st = (int)((pk >> 3) & 7u); ci--;
                     } else if (cur_st == 2) {
-                        cur_st = tbD1[idx]; cj--;
+                        cur_st = (int)((pk >> 6) & 7u); cj--;
                     } else if (cur_st == 3) {
-                        cur_st = tbI2[idx]; ci--;
+                        cur_st = (int)((pk >> 9) & 7u); ci--;
                     } else {
-                        cur_st = tbD2[idx]; cj--;
+                        cur_st = (int)((pk >> 12) & 7u); cj--;
                     }
                 }
+                trim_tl_vec(tb_pack);
             }
 
             res = mea_dp_align_banded(C_band);
@@ -1476,12 +1520,44 @@ int cladon_run_msa(
             if ((size_t)root.M * (size_t)root.M > 4000000ULL) ensure_seriation();
             const int n_cuts = (int)cand_nids.size();
             const int max_ref_w = ((size_t)root.M * (size_t)N > 65536ULL) ? 1 : 8;
-            int c_idx = 0, cur_w = 1;
+            // Precompute root residue->column index and per-edge EA once per accepted root state!
+            std::vector<int> root_row_of(N, -1);
+            std::vector<std::vector<int>> root_col_of(N);
+            std::vector<double> root_edge_ea(n_edges, 0.0);
+            auto rebuild_root_index = [&]() {
+                for (int k = 0; k < (int)root.seqs.size(); ++k) root_row_of[root.seqs[k]] = k;
+                for (int u = 0; u < N; ++u) {
+                    root_col_of[u].assign(lens[u], -1);
+                    const int ku = root_row_of[u];
+                    const int* rpos = root.pos.data() + (size_t)ku * root.M;
+                    for (int c = 0; c < root.M; ++c) if (rpos[c] >= 0) root_col_of[u][rpos[c]] = c;
+                }
+                double tot_s = 0.0;
+                for (int e = 0; e < n_edges; ++e) {
+                    const int u = edges[e].first, v = edges[e].second;
+                    const double w = seq_weights[u] * seq_weights[v] * (double)edge_w[e];
+                    const auto& sp = posts[e];
+                    const auto& cu = root_col_of[u]; const auto& cv = root_col_of[v];
+                    double es = 0.0;
+                    for (int i = 0; i < sp.L1; ++i) {
+                        const int ci = cu[i]; if (ci < 0) continue;
+                        for (int p = sp.row_ptr[i]; p < sp.row_ptr[i + 1]; ++p) {
+                            if (cv[sp.col_idx[p]] == ci) es += w * (double)sp.vals[p];
+                        }
+                    }
+                    root_edge_ea[e] = es;
+                    tot_s += es;
+                }
+                cur_ea = tot_s;
+            };
+            rebuild_root_index();
+
+            int c_idx = 0;
             while (c_idx < n_cuts) {
-                const int w_end = std::min(n_cuts, c_idx + cur_w);
+                const int w_end = std::min(n_cuts, c_idx + max_ref_w);
                 const int w_len = w_end - c_idx;
                 std::vector<Profile> cands(w_len);
-                std::vector<double> eas(w_len, -1e30);
+                std::vector<double> delta_eas(w_len, -1e30);
                 #pragma omp parallel for schedule(dynamic, 1) if (w_len > 1)
                 for (int wi = 0; wi < w_len; ++wi) {
                     int nid = cand_nids[c_idx + wi];
@@ -1489,22 +1565,56 @@ int cladon_run_msa(
                     for (int u : sub_leaves[nid]) { in_A[u] = 1; in_B[u] = 0; }
                     Profile pA = extract_subprofile(root, in_A);
                     Profile pB = extract_subprofile(root, in_B);
-                    cands[wi] = align_two_profiles(pA, pB, N > 256);
-                    eas[wi] = eval_alignment_ea(cands[wi]);
+                    Profile P = align_two_profiles(pA, pB, N > 256);
+
+                    // Exact incremental cross-edge Delta-EA: within-A and within-B pairwise alignments are invariant!
+                    std::vector<int> p_row_of(N, -1);
+                    for (int k = 0; k < (int)P.seqs.size(); ++k) p_row_of[P.seqs[k]] = k;
+                    std::vector<std::vector<int>> p_col_of(N);
+                    double d_ea = 0.0;
+                    for (int u : sub_leaves[nid]) {
+                        for (const auto& nb : seq_adj[u]) {
+                            const int v = nb.other;
+                            if (in_A[v]) continue; // strictly cross-edges (A <-> B) visited once each!
+                            const int e = nb.eid;
+                            if (p_col_of[u].empty()) {
+                                p_col_of[u].assign(lens[u], -1);
+                                const int* rp = P.pos.data() + (size_t)p_row_of[u] * P.M;
+                                for (int c = 0; c < P.M; ++c) if (rp[c] >= 0) p_col_of[u][rp[c]] = c;
+                            }
+                            if (p_col_of[v].empty()) {
+                                p_col_of[v].assign(lens[v], -1);
+                                const int* rp = P.pos.data() + (size_t)p_row_of[v] * P.M;
+                                for (int c = 0; c < P.M; ++c) if (rp[c] >= 0) p_col_of[v][rp[c]] = c;
+                            }
+                            const int eu = edges[e].first, ev = edges[e].second;
+                            const double w = seq_weights[eu] * seq_weights[ev] * (double)edge_w[e];
+                            const auto& sp = posts[e];
+                            const auto& cu = p_col_of[eu]; const auto& cv = p_col_of[ev];
+                            double new_es = 0.0;
+                            for (int i = 0; i < sp.L1; ++i) {
+                                const int ci = cu[i]; if (ci < 0) continue;
+                                for (int p = sp.row_ptr[i]; p < sp.row_ptr[i + 1]; ++p) {
+                                    if (cv[sp.col_idx[p]] == ci) new_es += w * (double)sp.vals[p];
+                                }
+                            }
+                            d_ea += (new_es - root_edge_ea[e]);
+                        }
+                    }
+                    cands[wi] = std::move(P);
+                    delta_eas[wi] = d_ea;
                 }
                 int win_wi = -1;
                 for (int wi = 0; wi < w_len; ++wi) {
-                    if (eas[wi] > cur_ea + 1e-4) { win_wi = wi; break; }
+                    if (delta_eas[wi] > 1e-4) { win_wi = wi; break; }
                 }
                 if (win_wi >= 0) {
                     root = std::move(cands[win_wi]);
-                    cur_ea = eas[win_wi];
+                    rebuild_root_index();
                     improved = true;
                     c_idx += win_wi + 1;
-                    cur_w = 1;
                 } else {
                     c_idx = w_end;
-                    cur_w = std::min(max_ref_w, cur_w * 2);
                 }
             }
             if (!improved) break;

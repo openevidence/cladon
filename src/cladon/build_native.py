@@ -65,6 +65,12 @@ def build_cuda_tree(verbose: bool = True) -> str:
                 print("Building CUDA tree library:", " ".join(cmd))
             subprocess.run(cmd, check=True)
         lib.replace(out)
+        for old_so in out.parent.glob("libcladon_tree_*.so"):
+            if old_so != out:
+                try:
+                    old_so.unlink()
+                except OSError:
+                    pass
     return str(out)
 
 

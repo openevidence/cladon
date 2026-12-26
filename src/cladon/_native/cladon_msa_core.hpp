@@ -11,8 +11,16 @@
 #ifdef _OPENMP
 #include <omp.h>
 #endif
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
+#include <immintrin.h>
+#endif
 
 namespace cladon {
+
+template<typename T>
+static inline void trim_tl_vec(std::vector<T>& v, size_t cap_bytes = (4ULL << 20)) {
+    if (v.capacity() * sizeof(T) > cap_bytes) std::vector<T>().swap(v);
+}
 
 // Portable IEEE-754 binary16 -> float32 helper (shared for memory-mapped FP16 embeddings)
 static inline float msa_fp16_to_fp32(uint16_t h) {
@@ -224,7 +232,25 @@ static inline void legendre_detrend_score_matrix(float* S, int L1, int L2, int d
 
 // Divergence-independent cached channel matrices (unshifted EBA and PSSM) for full pairs (L1*L2 <= 4M).
 // 4x4 register-blocked GEMM C[M1 x M2] = A[M1 x D] * B[M2 x D]^T
-static inline void msa_gemm_nt(const float* __restrict A, const float* __restrict B, float* __restrict C, int M1, int M2, int D) {
+
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
+__attribute__((target("avx2")))
+static inline double hsum256_pd(__m256d v) {
+    // Pairwise reduction: ((v0 + v2) + (v1 + v3)) — deterministic & symmetric!
+    __m128d lo = _mm256_castpd256_pd128(v);
+    __m128d hi = _mm256_extractf128_pd(v, 1);
+    __m128d s2 = _mm_add_pd(lo, hi);
+    __m128d sh = _mm_unpackhi_pd(s2, s2);
+    return _mm_cvtsd_f64(_mm_add_sd(s2, sh));
+}
+
+// 0.0-ULP transpose-commutative 4x4 register-blocked AVX2 FP64-accumulated GEMM:
+// Because IEEE-754 multiplication is commutative ((double)a[d]*(double)b[d] == (double)b[d]*(double)a[d])
+// and every (i, j) pair reduces the exact same 4-lane vector accumulator + scalar tail in identical order
+// whether computed as (i, j) in A*B^T or (j, i) in B*A^T, C_AB[i, j] == C_BA[j, i] to 0.0 ULP!
+__attribute__((target("avx2")))
+static void msa_gemm_nt_avx2(const float* __restrict A, const float* __restrict B, float* __restrict C, int M1, int M2, int D) {
+    const int D4 = D & ~3;
     int i = 0;
     for (; i + 3 < M1; i += 4) {
         const float* a0 = A + (size_t)(i + 0) * D;
@@ -235,27 +261,116 @@ static inline void msa_gemm_nt(const float* __restrict A, const float* __restric
         float* c1 = C + (size_t)(i + 1) * M2;
         float* c2 = C + (size_t)(i + 2) * M2;
         float* c3 = C + (size_t)(i + 3) * M2;
-        for (int j = 0; j < M2; ++j) {
-            const float* b = B + (size_t)j * D;
-            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-            #pragma omp simd reduction(+:s0,s1,s2,s3)
-            for (int d = 0; d < D; ++d) {
-                float bv = b[d];
-                s0 += a0[d] * bv; s1 += a1[d] * bv; s2 += a2[d] * bv; s3 += a3[d] * bv;
+        int j = 0;
+        for (; j + 3 < M2; j += 4) {
+            const float* b0 = B + (size_t)(j + 0) * D;
+            const float* b1 = B + (size_t)(j + 1) * D;
+            const float* b2 = B + (size_t)(j + 2) * D;
+            const float* b3 = B + (size_t)(j + 3) * D;
+            __m256d s00 = _mm256_setzero_pd(), s01 = _mm256_setzero_pd(), s02 = _mm256_setzero_pd(), s03 = _mm256_setzero_pd();
+            __m256d s10 = _mm256_setzero_pd(), s11 = _mm256_setzero_pd(), s12 = _mm256_setzero_pd(), s13 = _mm256_setzero_pd();
+            __m256d s20 = _mm256_setzero_pd(), s21 = _mm256_setzero_pd(), s22 = _mm256_setzero_pd(), s23 = _mm256_setzero_pd();
+            __m256d s30 = _mm256_setzero_pd(), s31 = _mm256_setzero_pd(), s32 = _mm256_setzero_pd(), s33 = _mm256_setzero_pd();
+            for (int d = 0; d < D4; d += 4) {
+                __m256d va0 = _mm256_cvtps_pd(_mm_loadu_ps(a0 + d));
+                __m256d va1 = _mm256_cvtps_pd(_mm_loadu_ps(a1 + d));
+                __m256d va2 = _mm256_cvtps_pd(_mm_loadu_ps(a2 + d));
+                __m256d va3 = _mm256_cvtps_pd(_mm_loadu_ps(a3 + d));
+                __m256d vb0 = _mm256_cvtps_pd(_mm_loadu_ps(b0 + d));
+                __m256d vb1 = _mm256_cvtps_pd(_mm_loadu_ps(b1 + d));
+                __m256d vb2 = _mm256_cvtps_pd(_mm_loadu_ps(b2 + d));
+                __m256d vb3 = _mm256_cvtps_pd(_mm_loadu_ps(b3 + d));
+                s00 = _mm256_add_pd(s00, _mm256_mul_pd(va0, vb0));
+                s01 = _mm256_add_pd(s01, _mm256_mul_pd(va0, vb1));
+                s02 = _mm256_add_pd(s02, _mm256_mul_pd(va0, vb2));
+                s03 = _mm256_add_pd(s03, _mm256_mul_pd(va0, vb3));
+                s10 = _mm256_add_pd(s10, _mm256_mul_pd(va1, vb0));
+                s11 = _mm256_add_pd(s11, _mm256_mul_pd(va1, vb1));
+                s12 = _mm256_add_pd(s12, _mm256_mul_pd(va1, vb2));
+                s13 = _mm256_add_pd(s13, _mm256_mul_pd(va1, vb3));
+                s20 = _mm256_add_pd(s20, _mm256_mul_pd(va2, vb0));
+                s21 = _mm256_add_pd(s21, _mm256_mul_pd(va2, vb1));
+                s22 = _mm256_add_pd(s22, _mm256_mul_pd(va2, vb2));
+                s23 = _mm256_add_pd(s23, _mm256_mul_pd(va2, vb3));
+                s30 = _mm256_add_pd(s30, _mm256_mul_pd(va3, vb0));
+                s31 = _mm256_add_pd(s31, _mm256_mul_pd(va3, vb1));
+                s32 = _mm256_add_pd(s32, _mm256_mul_pd(va3, vb2));
+                s33 = _mm256_add_pd(s33, _mm256_mul_pd(va3, vb3));
             }
-            c0[j] = s0; c1[j] = s1; c2[j] = s2; c3[j] = s3;
+            double r00 = hsum256_pd(s00), r01 = hsum256_pd(s01), r02 = hsum256_pd(s02), r03 = hsum256_pd(s03);
+            double r10 = hsum256_pd(s10), r11 = hsum256_pd(s11), r12 = hsum256_pd(s12), r13 = hsum256_pd(s13);
+            double r20 = hsum256_pd(s20), r21 = hsum256_pd(s21), r22 = hsum256_pd(s22), r23 = hsum256_pd(s23);
+            double r30 = hsum256_pd(s30), r31 = hsum256_pd(s31), r32 = hsum256_pd(s32), r33 = hsum256_pd(s33);
+            for (int d = D4; d < D; ++d) {
+                double da0 = a0[d], da1 = a1[d], da2 = a2[d], da3 = a3[d];
+                double db0 = b0[d], db1 = b1[d], db2 = b2[d], db3 = b3[d];
+                r00 += da0*db0; r01 += da0*db1; r02 += da0*db2; r03 += da0*db3;
+                r10 += da1*db0; r11 += da1*db1; r12 += da1*db2; r13 += da1*db3;
+                r20 += da2*db0; r21 += da2*db1; r22 += da2*db2; r23 += da2*db3;
+                r30 += da3*db0; r31 += da3*db1; r32 += da3*db2; r33 += da3*db3;
+            }
+            c0[j+0] = (float)r00; c0[j+1] = (float)r01; c0[j+2] = (float)r02; c0[j+3] = (float)r03;
+            c1[j+0] = (float)r10; c1[j+1] = (float)r11; c1[j+2] = (float)r12; c1[j+3] = (float)r13;
+            c2[j+0] = (float)r20; c2[j+1] = (float)r21; c2[j+2] = (float)r22; c2[j+3] = (float)r23;
+            c3[j+0] = (float)r30; c3[j+1] = (float)r31; c3[j+2] = (float)r32; c3[j+3] = (float)r33;
+        }
+        for (; j < M2; ++j) {
+            const float* bj = B + (size_t)j * D;
+            __m256d s0 = _mm256_setzero_pd(), s1 = _mm256_setzero_pd(), s2 = _mm256_setzero_pd(), s3 = _mm256_setzero_pd();
+            for (int d = 0; d < D4; d += 4) {
+                __m256d vb = _mm256_cvtps_pd(_mm_loadu_ps(bj + d));
+                s0 = _mm256_add_pd(s0, _mm256_mul_pd(_mm256_cvtps_pd(_mm_loadu_ps(a0 + d)), vb));
+                s1 = _mm256_add_pd(s1, _mm256_mul_pd(_mm256_cvtps_pd(_mm_loadu_ps(a1 + d)), vb));
+                s2 = _mm256_add_pd(s2, _mm256_mul_pd(_mm256_cvtps_pd(_mm_loadu_ps(a2 + d)), vb));
+                s3 = _mm256_add_pd(s3, _mm256_mul_pd(_mm256_cvtps_pd(_mm_loadu_ps(a3 + d)), vb));
+            }
+            double r0 = hsum256_pd(s0), r1 = hsum256_pd(s1), r2 = hsum256_pd(s2), r3 = hsum256_pd(s3);
+            for (int d = D4; d < D; ++d) {
+                double db = bj[d];
+                r0 += (double)a0[d]*db; r1 += (double)a1[d]*db; r2 += (double)a2[d]*db; r3 += (double)a3[d]*db;
+            }
+            c0[j] = (float)r0; c1[j] = (float)r1; c2[j] = (float)r2; c3[j] = (float)r3;
         }
     }
     for (; i < M1; ++i) {
-        const float* a = A + (size_t)i * D;
-        float* c = C + (size_t)i * M2;
+        const float* ai = A + (size_t)i * D;
+        float* ci = C + (size_t)i * M2;
         for (int j = 0; j < M2; ++j) {
-            const float* b = B + (size_t)j * D;
-            float s = 0.0f;
-            #pragma omp simd reduction(+:s)
-            for (int d = 0; d < D; ++d) s += a[d] * b[d];
-            c[j] = s;
+            const float* bj = B + (size_t)j * D;
+            __m256d s0 = _mm256_setzero_pd();
+            for (int d = 0; d < D4; d += 4) {
+                s0 = _mm256_add_pd(s0, _mm256_mul_pd(_mm256_cvtps_pd(_mm_loadu_ps(ai + d)), _mm256_cvtps_pd(_mm_loadu_ps(bj + d))));
+            }
+            double r0 = hsum256_pd(s0);
+            for (int d = D4; d < D; ++d) r0 += (double)ai[d] * (double)bj[d];
+            ci[j] = (float)r0;
         }
+    }
+}
+#endif
+
+static inline float msa_dot_f64_4chain(const float* __restrict a, const float* __restrict b, int D) {
+    double c0 = 0.0, c1 = 0.0, c2 = 0.0, c3 = 0.0;
+    int d = 0;
+    for (; d + 3 < D; d += 4) {
+        c0 += (double)a[d + 0] * (double)b[d + 0];
+        c1 += (double)a[d + 1] * (double)b[d + 1];
+        c2 += (double)a[d + 2] * (double)b[d + 2];
+        c3 += (double)a[d + 3] * (double)b[d + 3];
+    }
+    double r = (c0 + c2) + (c1 + c3);
+    for (; d < D; ++d) r += (double)a[d] * (double)b[d];
+    return (float)r;
+}
+
+static inline void msa_gemm_nt(const float* __restrict A, const float* __restrict B, float* __restrict C, int M1, int M2, int D) {
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
+    if (__builtin_cpu_supports("avx2")) { msa_gemm_nt_avx2(A, B, C, M1, M2, D); return; }
+#endif
+    for (int i = 0; i < M1; ++i) {
+        const float* ai = A + (size_t)i * D;
+        float* ci = C + (size_t)i * M2;
+        for (int j = 0; j < M2; ++j) ci[j] = msa_dot_f64_4chain(ai, B + (size_t)j * D, D);
     }
 }
 
@@ -389,21 +504,17 @@ static inline float sym_jacobi_sinkhorn1_eba(float* M, int M1, int M2, const dou
     return compute_shannon_diag3_evt_weight(M, M1, M2);
 }
 
+
 struct StridedJacobiSinkhornEBA {
+    static constexpr int TILE_R = 64;
     float w_evt = 1.0f;
     std::vector<float> rmu, rinv, cmu, cinv, alpha, beta, rmu2, rinv2, cmu2, cinv2;
 
     static inline float dot_vec(const float* a, const float* b, int D) {
-        float s = 0.0f;
-        #pragma omp simd reduction(+:s)
-        for (int d = 0; d < D; ++d) s += a[d] * b[d];
-        return s;
+        return msa_dot_f64_4chain(a, b, D);
     }
 
-    // Exact 64-row tiled O(M2)-RAM 1-step symmetric Jacobi Log-Sinkhorn EBA +
-    // exact contiguous 3-mer diagonal Shannon EVT channel weight (zero stride grid,
-    // matches dense sym_jacobi_sinkhorn1_eba across shifted/unequal >4M pairs!).
-    void init(const float* E1, int M1, const float* E2, int M2, int D) {
+    void init(const float* E1, int M1, const float* E2, int M2, int D, const double* wa = nullptr, const double* wb = nullptr) {
         rmu.assign(M1, 0.0f); rinv.assign(M1, 1.0f);
         cmu.assign(M2, 0.0f); cinv.assign(M2, 1.0f);
         alpha.assign(M1, 0.0f); beta.assign(M2, 0.0f);
@@ -412,34 +523,75 @@ struct StridedJacobiSinkhornEBA {
         w_evt = 1.0f;
         if (M1 <= 0 || M2 <= 0 || D <= 0) return;
 
-        constexpr int TILE_R = 64;
-        std::vector<float> tile((size_t)std::min(M1, TILE_R) * M2);
+        double swa = 0.0, swb = 0.0;
+        if (wa) { for (int i = 0; i < M1; ++i) swa += wa[i]; } else swa = (double)M1;
+        if (wb) { for (int j = 0; j < M2; ++j) swb += wb[j]; } else swb = (double)M2;
+        const double inv_swa = 1.0 / std::max(1e-12, swa);
+        const double inv_swb = 1.0 / std::max(1e-12, swb);
 
-        // Pass 1: Exact first-stage EBA row & column means/stds over all M1 * M2 cells.
+        const int n_tiles = (M1 + TILE_R - 1) / TILE_R;
+        #ifdef _OPENMP
+        const bool par_t = (!omp_in_parallel() && n_tiles >= 2 && (size_t)M1 * (size_t)M2 > 4000000ULL);
+        #else
+        const bool par_t = false;
+        #endif
+        (void)par_t;
+
         std::vector<double> csum(M2, 0.0), csq(M2, 0.0);
-        for (int i0 = 0; i0 < M1; i0 += TILE_R) {
-            const int bh = std::min(TILE_R, M1 - i0);
-            msa_gemm_nt(E1 + (size_t)i0 * D, E2, tile.data(), bh, M2, D);
-            for (int r = 0; r < bh; ++r) {
-                const float* row = tile.data() + (size_t)r * M2;
-                double rs = 0.0, r2 = 0.0;
-                for (int j = 0; j < M2; ++j) {
-                    const double v = (double)row[j];
-                    rs += v; r2 += v * v;
-                    csum[j] += v; csq[j] += v * v;
+        if (!par_t) {
+            std::vector<float> tile((size_t)std::min(M1, TILE_R) * M2);
+            for (int i0 = 0; i0 < M1; i0 += TILE_R) {
+                const int bh = std::min(TILE_R, M1 - i0);
+                msa_gemm_nt(E1 + (size_t)i0 * D, E2, tile.data(), bh, M2, D);
+                for (int r = 0; r < bh; ++r) {
+                    const int i = i0 + r;
+                    const float* row = tile.data() + (size_t)r * M2;
+                    const double wi = wa ? wa[i] : 1.0;
+                    double rs = 0.0, r2 = 0.0;
+                    for (int j = 0; j < M2; ++j) {
+                        const double v = (double)row[j], wj = wb ? wb[j] : 1.0;
+                        rs += wj * v; r2 += wj * v * v;
+                        csum[j] += wi * v; csq[j] += wi * v * v;
+                    }
+                    const double m = rs * inv_swb;
+                    rmu[i] = (float)m;
+                    rinv[i] = (float)(1.0 / std::sqrt(std::max(1e-6, r2 * inv_swb - m * m)));
                 }
-                const double m = rs / (double)M2;
-                rmu[i0 + r] = (float)m;
-                rinv[i0 + r] = (float)(1.0 / std::sqrt(std::max(1e-6, r2 / (double)M2 - m * m)));
             }
+        } else {
+            std::vector<std::vector<double>> t_cs(n_tiles, std::vector<double>(M2, 0.0)), t_cq(n_tiles, std::vector<double>(M2, 0.0));
+            #pragma omp parallel
+            {
+                std::vector<float> tile((size_t)TILE_R * M2);
+                #pragma omp for schedule(static)
+                for (int ti = 0; ti < n_tiles; ++ti) {
+                    const int i0 = ti * TILE_R, bh = std::min(TILE_R, M1 - i0);
+                    msa_gemm_nt(E1 + (size_t)i0 * D, E2, tile.data(), bh, M2, D);
+                    double* lcs = t_cs[ti].data(); double* lcq = t_cq[ti].data();
+                    for (int r = 0; r < bh; ++r) {
+                        const int i = i0 + r;
+                        const float* row = tile.data() + (size_t)r * M2;
+                        const double wi = wa ? wa[i] : 1.0;
+                        double rs = 0.0, r2 = 0.0;
+                        for (int j = 0; j < M2; ++j) {
+                            const double v = (double)row[j], wj = wb ? wb[j] : 1.0;
+                            rs += wj * v; r2 += wj * v * v;
+                            lcs[j] += wi * v; lcq[j] += wi * v * v;
+                        }
+                        const double m = rs * inv_swb;
+                        rmu[i] = (float)m;
+                        rinv[i] = (float)(1.0 / std::sqrt(std::max(1e-6, r2 * inv_swb - m * m)));
+                    }
+                }
+            }
+            for (int ti = 0; ti < n_tiles; ++ti) for (int j = 0; j < M2; ++j) { csum[j] += t_cs[ti][j]; csq[j] += t_cq[ti][j]; }
         }
         for (int j = 0; j < M2; ++j) {
-            const double m = csum[j] / (double)M1;
+            const double m = csum[j] * inv_swa;
             cmu[j] = (float)m;
-            cinv[j] = (float)(1.0 / std::sqrt(std::max(1e-6, csq[j] / (double)M1 - m * m)));
+            cinv[j] = (float)(1.0 / std::sqrt(std::max(1e-6, csq[j] * inv_swa - m * m)));
         }
 
-        // Pass 2: Exact simultaneous 1-step Jacobi Log-Sinkhorn duals (alpha, beta) with online LSE in double.
         const int M_max = std::max({1, M1, M2});
         const float log_mmax = std::log((float)M_max);
         const int row_slack = std::max(0, M1 - M2);
@@ -447,65 +599,143 @@ struct StridedJacobiSinkhornEBA {
         const float log_rslack = (row_slack > 0) ? std::log((float)row_slack) : -1e30f;
         const float log_cslack = (col_slack > 0) ? std::log((float)col_slack) : -1e30f;
         std::vector<float> cmax_v(M2, (col_slack > 0) ? log_cslack : -1e30f);
-        std::vector<double> col_acc(M2, (col_slack > 0) ? 1.0 : 0.0);
-        for (int i0 = 0; i0 < M1; i0 += TILE_R) {
-            const int bh = std::min(TILE_R, M1 - i0);
-            msa_gemm_nt(E1 + (size_t)i0 * D, E2, tile.data(), bh, M2, D);
-            for (int r = 0; r < bh; ++r) {
-                const int i = i0 + r;
-                float* row = tile.data() + (size_t)r * M2;
-                const float rm = rmu[i], ri = rinv[i];
-                float rmx = (row_slack > 0) ? log_rslack : -1e30f;
-                for (int j = 0; j < M2; ++j) {
-                    const float z1 = 0.5f * ((row[j] - rm) * ri + (row[j] - cmu[j]) * cinv[j]);
-                    row[j] = z1;
-                    if (z1 > rmx) rmx = z1;
-                    const float cm = cmax_v[j];
-                    if (z1 > cm) {
-                        col_acc[j] = (cm > -1e29f) ? (col_acc[j] * std::exp((double)cm - (double)z1) + 1.0) : 1.0;
-                        cmax_v[j] = z1;
-                    } else {
-                        col_acc[j] += std::exp((double)z1 - (double)cm);
+
+        #pragma omp parallel if (par_t)
+        {
+            std::vector<float> tile((size_t)TILE_R * M2);
+            std::vector<float> l_cm(M2, (col_slack > 0) ? log_cslack : -1e30f);
+            #pragma omp for schedule(static)
+            for (int ti = 0; ti < n_tiles; ++ti) {
+                const int i0 = ti * TILE_R, bh = std::min(TILE_R, M1 - i0);
+                msa_gemm_nt(E1 + (size_t)i0 * D, E2, tile.data(), bh, M2, D);
+                for (int r = 0; r < bh; ++r) {
+                    const int i = i0 + r;
+                    float* row = tile.data() + (size_t)r * M2;
+                    const float rm = rmu[i], ri = rinv[i];
+                    float rmx = (row_slack > 0) ? log_rslack : -1e30f;
+                    for (int j = 0; j < M2; ++j) {
+                        const float z1 = 0.5f * ((row[j] - rm) * ri + (row[j] - cmu[j]) * cinv[j]);
+                        row[j] = z1;
+                        if (z1 > rmx) rmx = z1;
+                        if (z1 > l_cm[j]) l_cm[j] = z1;
+                    }
+                    double racc = (row_slack > 0) ? (double)std::exp(log_rslack - rmx) : 0.0;
+                    for (int j = 0; j < M2; ++j) racc += (double)std::exp(row[j] - rmx);
+                    alpha[i] = 0.5f * (rmx + (float)std::log(std::max(racc, 1e-30)) - log_mmax);
+                }
+            }
+            #pragma omp critical
+            {
+                for (int j = 0; j < M2; ++j) if (l_cm[j] > cmax_v[j]) cmax_v[j] = l_cm[j];
+            }
+        }
+
+        std::vector<double> col_acc(M2, 0.0);
+        if (col_slack > 0) for (int j = 0; j < M2; ++j) col_acc[j] = (double)std::exp(log_cslack - cmax_v[j]);
+        if (!par_t) {
+            std::vector<float> tile((size_t)std::min(M1, TILE_R) * M2);
+            for (int i0 = 0; i0 < M1; i0 += TILE_R) {
+                const int bh = std::min(TILE_R, M1 - i0);
+                msa_gemm_nt(E1 + (size_t)i0 * D, E2, tile.data(), bh, M2, D);
+                for (int r = 0; r < bh; ++r) {
+                    const int i = i0 + r;
+                    const float* row = tile.data() + (size_t)r * M2;
+                    const float rm = rmu[i], ri = rinv[i];
+                    for (int j = 0; j < M2; ++j) {
+                        const float z1 = 0.5f * ((row[j] - rm) * ri + (row[j] - cmu[j]) * cinv[j]);
+                        col_acc[j] += (double)std::exp(z1 - cmax_v[j]);
                     }
                 }
-                double racc = (row_slack > 0) ? std::exp((double)log_rslack - (double)rmx) : 0.0;
-                for (int j = 0; j < M2; ++j) racc += std::exp((double)row[j] - (double)rmx);
-                alpha[i] = 0.5f * (rmx + (float)std::log(std::max(racc, 1e-30)) - log_mmax);
             }
+        } else {
+            std::vector<std::vector<double>> t_ca(n_tiles, std::vector<double>(M2, 0.0));
+            #pragma omp parallel
+            {
+                std::vector<float> tile((size_t)TILE_R * M2);
+                #pragma omp for schedule(static)
+                for (int ti = 0; ti < n_tiles; ++ti) {
+                    const int i0 = ti * TILE_R, bh = std::min(TILE_R, M1 - i0);
+                    msa_gemm_nt(E1 + (size_t)i0 * D, E2, tile.data(), bh, M2, D);
+                    double* lca = t_ca[ti].data();
+                    for (int r = 0; r < bh; ++r) {
+                        const int i = i0 + r;
+                        const float* row = tile.data() + (size_t)r * M2;
+                        const float rm = rmu[i], ri = rinv[i];
+                        for (int j = 0; j < M2; ++j) {
+                            const float z1 = 0.5f * ((row[j] - rm) * ri + (row[j] - cmu[j]) * cinv[j]);
+                            lca[j] += (double)std::exp(z1 - cmax_v[j]);
+                        }
+                    }
+                }
+            }
+            for (int ti = 0; ti < n_tiles; ++ti) for (int j = 0; j < M2; ++j) col_acc[j] += t_ca[ti][j];
         }
         for (int j = 0; j < M2; ++j) {
             beta[j] = 0.5f * (cmax_v[j] + (float)std::log(std::max(col_acc[j], 1e-30)) - log_mmax);
         }
 
-        // Pass 3: Exact post-Sinkhorn second-stage EBA row & column means/stds.
         std::fill(csum.begin(), csum.end(), 0.0);
         std::fill(csq.begin(), csq.end(), 0.0);
-        for (int i0 = 0; i0 < M1; i0 += TILE_R) {
-            const int bh = std::min(TILE_R, M1 - i0);
-            msa_gemm_nt(E1 + (size_t)i0 * D, E2, tile.data(), bh, M2, D);
-            for (int r = 0; r < bh; ++r) {
-                const int i = i0 + r;
-                const float* row = tile.data() + (size_t)r * M2;
-                const float rm = rmu[i], ri = rinv[i], ai = alpha[i];
-                double rs = 0.0, r2 = 0.0;
-                for (int j = 0; j < M2; ++j) {
-                    const float z1 = 0.5f * ((row[j] - rm) * ri + (row[j] - cmu[j]) * cinv[j]);
-                    const double u = (double)(z1 - (ai + beta[j]));
-                    rs += u; r2 += u * u;
-                    csum[j] += u; csq[j] += u * u;
+        if (!par_t) {
+            std::vector<float> tile((size_t)std::min(M1, TILE_R) * M2);
+            for (int i0 = 0; i0 < M1; i0 += TILE_R) {
+                const int bh = std::min(TILE_R, M1 - i0);
+                msa_gemm_nt(E1 + (size_t)i0 * D, E2, tile.data(), bh, M2, D);
+                for (int r = 0; r < bh; ++r) {
+                    const int i = i0 + r;
+                    const float* row = tile.data() + (size_t)r * M2;
+                    const float rm = rmu[i], ri = rinv[i], ai = alpha[i];
+                    const double wi = wa ? wa[i] : 1.0;
+                    double rs = 0.0, r2 = 0.0;
+                    for (int j = 0; j < M2; ++j) {
+                        const float z1 = 0.5f * ((row[j] - rm) * ri + (row[j] - cmu[j]) * cinv[j]);
+                        const double u = (double)(z1 - (ai + beta[j]));
+                        const double wj = wb ? wb[j] : 1.0;
+                        rs += wj * u; r2 += wj * u * u;
+                        csum[j] += wi * u; csq[j] += wi * u * u;
+                    }
+                    const double m = rs * inv_swb;
+                    rmu2[i] = (float)m;
+                    rinv2[i] = (float)(1.0 / std::sqrt(std::max(1e-6, r2 * inv_swb - m * m)));
                 }
-                const double m = rs / (double)M2;
-                rmu2[i] = (float)m;
-                rinv2[i] = (float)(1.0 / std::sqrt(std::max(1e-6, r2 / (double)M2 - m * m)));
             }
+        } else {
+            std::vector<std::vector<double>> t_cs(n_tiles, std::vector<double>(M2, 0.0)), t_cq(n_tiles, std::vector<double>(M2, 0.0));
+            #pragma omp parallel
+            {
+                std::vector<float> tile((size_t)TILE_R * M2);
+                #pragma omp for schedule(static)
+                for (int ti = 0; ti < n_tiles; ++ti) {
+                    const int i0 = ti * TILE_R, bh = std::min(TILE_R, M1 - i0);
+                    msa_gemm_nt(E1 + (size_t)i0 * D, E2, tile.data(), bh, M2, D);
+                    double* lcs = t_cs[ti].data(); double* lcq = t_cq[ti].data();
+                    for (int r = 0; r < bh; ++r) {
+                        const int i = i0 + r;
+                        const float* row = tile.data() + (size_t)r * M2;
+                        const float rm = rmu[i], ri = rinv[i], ai = alpha[i];
+                        const double wi = wa ? wa[i] : 1.0;
+                        double rs = 0.0, r2 = 0.0;
+                        for (int j = 0; j < M2; ++j) {
+                            const float z1 = 0.5f * ((row[j] - rm) * ri + (row[j] - cmu[j]) * cinv[j]);
+                            const double u = (double)(z1 - (ai + beta[j]));
+                            const double wj = wb ? wb[j] : 1.0;
+                            rs += wj * u; r2 += wj * u * u;
+                            lcs[j] += wi * u; lcq[j] += wi * u * u;
+                        }
+                        const double m = rs * inv_swb;
+                        rmu2[i] = (float)m;
+                        rinv2[i] = (float)(1.0 / std::sqrt(std::max(1e-6, r2 * inv_swb - m * m)));
+                    }
+                }
+            }
+            for (int ti = 0; ti < n_tiles; ++ti) for (int j = 0; j < M2; ++j) { csum[j] += t_cs[ti][j]; csq[j] += t_cq[ti][j]; }
         }
         for (int j = 0; j < M2; ++j) {
-            const double m = csum[j] / (double)M1;
+            const double m = csum[j] * inv_swa;
             cmu2[j] = (float)m;
-            cinv2[j] = (float)(1.0 / std::sqrt(std::max(1e-6, csq[j] / (double)M1 - m * m)));
+            cinv2[j] = (float)(1.0 / std::sqrt(std::max(1e-6, csq[j] * inv_swa - m * m)));
         }
 
-        // Pass 4: Exact contiguous 3-mer diagonal Shannon EVT weight in O(M2) RAM!
         if (M1 < 2 || M2 < 2) { w_evt = 1.0f; return; }
         const bool use_d3 = (M1 >= 3 && M2 >= 3);
         const int d1 = use_d3 ? (M1 - 2) : M1;
@@ -515,47 +745,57 @@ struct StridedJacobiSinkhornEBA {
         const float tau_c = std::sqrt(2.0f * std::log((float)std::max(2, d1)));
         const float inv_rt3 = 0.5773502691896258f;
         std::vector<float> cmx(d2, -1e30f);
-        std::vector<float> prev2(M2), prev1(M2), cur(M2);
-        double sum_er = 0.0;
-        for (int i0 = 0; i0 < M1; i0 += TILE_R) {
-            const int bh = std::min(TILE_R, M1 - i0);
-            msa_gemm_nt(E1 + (size_t)i0 * D, E2, tile.data(), bh, M2, D);
-            for (int r = 0; r < bh; ++r) {
-                const int i = i0 + r;
-                const float* row = tile.data() + (size_t)r * M2;
-                const float rm = rmu[i], ri = rinv[i], ai = alpha[i], rm2 = rmu2[i], ri2 = rinv2[i];
-                for (int j = 0; j < M2; ++j) {
-                    const float z1 = 0.5f * ((row[j] - rm) * ri + (row[j] - cmu[j]) * cinv[j]);
-                    const float u = z1 - (ai + beta[j]);
-                    cur[j] = 0.5f * ((u - rm2) * ri2 + (u - cmu2[j]) * cinv2[j]);
+        std::vector<float> row_rmx(d1, -1e30f);
+        const int n_dtiles = (d1 + TILE_R - 1) / TILE_R;
+        #pragma omp parallel if (par_t)
+        {
+            std::vector<float> tile((size_t)(TILE_R + 2) * M2);
+            std::vector<float> l_cmx(d2, -1e30f);
+            #pragma omp for schedule(static)
+            for (int ti = 0; ti < n_dtiles; ++ti) {
+                const int i0 = ti * TILE_R, rows_d1 = std::min(TILE_R, d1 - i0);
+                const int gemm_rows = use_d3 ? (rows_d1 + 2) : rows_d1;
+                msa_gemm_nt(E1 + (size_t)i0 * D, E2, tile.data(), gemm_rows, M2, D);
+                for (int r = 0; r < gemm_rows; ++r) {
+                    const int i = i0 + r;
+                    float* row = tile.data() + (size_t)r * M2;
+                    const float rm = rmu[i], ri = rinv[i], ai = alpha[i], rm2 = rmu2[i], ri2 = rinv2[i];
+                    for (int j = 0; j < M2; ++j) {
+                        const float z1 = 0.5f * ((row[j] - rm) * ri + (row[j] - cmu[j]) * cinv[j]);
+                        const float u = z1 - (ai + beta[j]);
+                        row[j] = 0.5f * ((u - rm2) * ri2 + (u - cmu2[j]) * cinv2[j]);
+                    }
                 }
-                if (use_d3) {
-                    if (i >= 2) {
-                        float rmx = -1e30f;
-                        for (int j = 0; j < d2; ++j) {
-                            const float v = (prev2[j] + prev1[j + 1] + cur[j + 2]) * inv_rt3;
-                            if (v > rmx) rmx = v;
-                            if (v > cmx[j]) cmx[j] = v;
-                        }
-                        if (rmx > tau_r) sum_er += (double)(rmx - tau_r);
-                    }
-                    prev2.swap(prev1);
-                    prev1.swap(cur);
-                } else {
+                for (int r = 0; r < rows_d1; ++r) {
                     float rmx = -1e30f;
-                    for (int j = 0; j < d2; ++j) {
-                        const float v = cur[j];
-                        if (v > rmx) rmx = v;
-                        if (v > cmx[j]) cmx[j] = v;
+                    if (use_d3) {
+                        const float* r0 = tile.data() + (size_t)r * M2;
+                        const float* r1 = tile.data() + (size_t)(r + 1) * M2;
+                        const float* r2 = tile.data() + (size_t)(r + 2) * M2;
+                        for (int j = 0; j < d2; ++j) {
+                            const float v = (r0[j] + r1[j + 1] + r2[j + 2]) * inv_rt3;
+                            if (v > rmx) rmx = v;
+                            if (v > l_cmx[j]) l_cmx[j] = v;
+                        }
+                    } else {
+                        const float* r0 = tile.data() + (size_t)r * M2;
+                        for (int j = 0; j < d2; ++j) {
+                            const float v = r0[j];
+                            if (v > rmx) rmx = v;
+                            if (v > l_cmx[j]) l_cmx[j] = v;
+                        }
                     }
-                    if (rmx > tau_r) sum_er += (double)(rmx - tau_r);
+                    row_rmx[i0 + r] = rmx;
                 }
             }
+            #pragma omp critical
+            {
+                for (int j = 0; j < d2; ++j) if (l_cmx[j] > cmx[j]) cmx[j] = l_cmx[j];
+            }
         }
-        double sum_ec = 0.0;
-        for (int j = 0; j < d2; ++j) {
-            if (cmx[j] > tau_c) sum_ec += (double)(cmx[j] - tau_c);
-        }
+        double sum_er = 0.0, sum_ec = 0.0;
+        for (int i = 0; i < d1; ++i) if (row_rmx[i] > tau_r) sum_er += (double)(row_rmx[i] - tau_r);
+        for (int j = 0; j < d2; ++j) if (cmx[j] > tau_c) sum_ec += (double)(cmx[j] - tau_c);
         w_evt = (float)std::log1p(sum_er * inv_d1 + sum_ec * inv_d2);
     }
 
@@ -571,6 +811,7 @@ struct SharedEdgeChannels {
     int L1 = 0, L2 = 0;
     std::vector<float> s_emb;   // [L1 * L2] unshifted 0.5*(z_row + z_col), or empty
     std::vector<float> s_pssm;  // [L1 * L2] log Soding co-emission, or empty
+    std::vector<float> E1_long, E2_long; // O((L1 + L2) * D) cached unit embeddings for L1*L2 > 4M
     StridedJacobiSinkhornEBA tiled_sink; // O(L1 + L2) cached exact tiled duals + w_evt for L1*L2 > 4M
     bool has_tiled_sink = false;
 };
@@ -843,7 +1084,7 @@ static void build_shared_edge_channels(
     SharedEdgeChannels& out
 ) {
     out.L1 = L1; out.L2 = L2;
-    out.s_emb.clear(); out.s_pssm.clear();
+    out.s_emb.clear(); out.s_pssm.clear(); out.E1_long.clear(); out.E2_long.clear();
     out.has_tiled_sink = false;
     if (L1 <= 0 || L2 <= 0) return;
     auto idx2 = [&](int j) -> int { return rev_seq2 ? (L2 - 1 - j) : j; };
@@ -851,15 +1092,18 @@ static void build_shared_edge_channels(
 
     bool has_emb = (want_emb && D_emb > 0 && ((zp_f32_1 && zp_f32_2) || (zp_f16_1 && zp_f16_2)));
     if (has_emb) {
-        std::vector<float> E1((size_t)L1 * D_emb), E2((size_t)L2 * D_emb);
-        for (int i = 0; i < L1; ++i) read_unit_emb_row(zp_f32_1, zp_f16_1, i, D_emb, E1.data() + (size_t)i * D_emb);
-        for (int j = 0; j < L2; ++j) read_unit_emb_row(zp_f32_2, zp_f16_2, idx2(j), D_emb, E2.data() + (size_t)j * D_emb);
         if (is_full) {
+            std::vector<float> E1((size_t)L1 * D_emb), E2((size_t)L2 * D_emb);
+            for (int i = 0; i < L1; ++i) read_unit_emb_row(zp_f32_1, zp_f16_1, i, D_emb, E1.data() + (size_t)i * D_emb);
+            for (int j = 0; j < L2; ++j) read_unit_emb_row(zp_f32_2, zp_f16_2, idx2(j), D_emb, E2.data() + (size_t)j * D_emb);
             out.s_emb.resize((size_t)L1 * L2);
             msa_gemm_nt(E1.data(), E2.data(), out.s_emb.data(), L1, L2, D_emb);
             out.w_emb_evt = sym_jacobi_sinkhorn1_eba(out.s_emb.data(), L1, L2);
         } else {
-            out.tiled_sink.init(E1.data(), L1, E2.data(), L2, D_emb);
+            out.E1_long.resize((size_t)L1 * D_emb); out.E2_long.resize((size_t)L2 * D_emb);
+            for (int i = 0; i < L1; ++i) read_unit_emb_row(zp_f32_1, zp_f16_1, i, D_emb, out.E1_long.data() + (size_t)i * D_emb);
+            for (int j = 0; j < L2; ++j) read_unit_emb_row(zp_f32_2, zp_f16_2, idx2(j), D_emb, out.E2_long.data() + (size_t)j * D_emb);
+            out.tiled_sink.init(out.E1_long.data(), L1, out.E2_long.data(), L2, D_emb);
             out.w_emb_evt = out.tiled_sink.w_evt;
             out.has_tiled_sink = true;
         }
@@ -966,15 +1210,36 @@ static void compute_multichannel_scores_banded(
         }
     }
 
-    const bool use_shared_tiled = (!full && shared && shared->has_tiled_sink && shared->L1 == L1 && shared->L2 == L2 && w_emb > 0.0f && D_emb > 0);
-    bool has_emb = (w_emb > 0.0f && D_emb > 0 && (use_shared_emb || (zp_f32_1 && zp_f32_2) || (zp_f16_1 && zp_f16_2)));
+    const bool use_shared_tiled = (!full && shared && shared->has_tiled_sink && !shared->E1_long.empty() && shared->L1 == L1 && shared->L2 == L2 && w_emb > 0.0f && D_emb > 0);
+    bool has_emb = (w_emb > 0.0f && D_emb > 0 && (use_shared_emb || use_shared_tiled || (zp_f32_1 && zp_f32_2) || (zp_f16_1 && zp_f16_2)));
     std::vector<float> E1, E2;
     StridedJacobiSinkhornEBA strided_sink;
-    const StridedJacobiSinkhornEBA* active_sink = &strided_sink;
+    const StridedJacobiSinkhornEBA* active_sink = nullptr;
+    const float* act_E1 = nullptr;
+    const float* act_E2 = nullptr;
     if (use_shared_emb) {
         const float we_sh = w_emb * shared->w_emb_evt;
         for (size_t idx = 0; idx < (size_t)L1 * L2; ++idx) {
             out.vals[idx] = we_sh * (shared->s_emb[idx] + emb_shift);
+        }
+    } else if (use_shared_tiled) {
+        active_sink = &shared->tiled_sink;
+        act_E1 = shared->E1_long.data();
+        act_E2 = shared->E2_long.data();
+        const float we_st = w_emb * active_sink->w_evt;
+        #ifdef _OPENMP
+        const bool par_b = (!omp_in_parallel() && out.vals.size() > 65536);
+        #else
+        const bool par_b = false;
+        #endif
+        (void)par_b;
+        #pragma omp parallel for schedule(static) if (par_b)
+        for (int i = 0; i < L1; ++i) {
+            float* srow = out.vals.data() + out.row_off[i];
+            int lo = out.jlo[i], hi = out.jhi[i];
+            for (int j = lo; j <= hi; ++j) {
+                srow[j - lo] = we_st * (active_sink->eval(act_E1, act_E2, D_emb, i, j) + emb_shift);
+            }
         }
     } else if (has_emb) {
         E1.resize((size_t)L1 * D_emb);
@@ -988,18 +1253,21 @@ static void compute_multichannel_scores_banded(
             const float we_f = w_emb * sym_jacobi_sinkhorn1_eba(C_tmp.data(), L1, L2);
             for (size_t idx = 0; idx < (size_t)L1 * L2; ++idx) out.vals[idx] = we_f * (C_tmp[idx] + emb_shift);
         } else {
-            if (use_shared_tiled) {
-                active_sink = &shared->tiled_sink;
-            } else {
-                strided_sink.init(E1.data(), L1, E2.data(), L2, D_emb);
-                active_sink = &strided_sink;
-            }
+            strided_sink.init(E1.data(), L1, E2.data(), L2, D_emb);
+            active_sink = &strided_sink; act_E1 = E1.data(); act_E2 = E2.data();
             const float we_st = w_emb * active_sink->w_evt;
+            #ifdef _OPENMP
+            const bool par_b = (!omp_in_parallel() && out.vals.size() > 65536);
+            #else
+            const bool par_b = false;
+            #endif
+            (void)par_b;
+            #pragma omp parallel for schedule(static) if (par_b)
             for (int i = 0; i < L1; ++i) {
                 float* srow = out.vals.data() + out.row_off[i];
                 int lo = out.jlo[i], hi = out.jhi[i];
                 for (int j = lo; j <= hi; ++j) {
-                    srow[j - lo] = we_st * (active_sink->eval(E1.data(), E2.data(), D_emb, i, j) + emb_shift);
+                    srow[j - lo] = we_st * (active_sink->eval(act_E1, act_E2, D_emb, i, j) + emb_shift);
                 }
             }
         }
@@ -1031,11 +1299,46 @@ static void compute_multichannel_scores_banded(
         return sc;
     };
 
-    for (int i = 0; i < L1; ++i) {
-        float* srow = out.vals.data() + out.row_off[i];
-        int lo = out.jlo[i], hi = out.jhi[i];
-        for (int j = lo; j <= hi; ++j) {
-            srow[j - lo] += score_pair_channels(i, j);
+    if (full) {
+        const size_t TOT = (size_t)L1 * L2;
+        if (w_seq > 0.0f) {
+            for (int i = 0; i < L1; ++i) {
+                const int a1 = aa1[i];
+                if (a1 >= A_dim) continue;
+                const float* mrow = logM_seq.data() + (size_t)a1 * A_dim;
+                float* srow = out.vals.data() + (size_t)i * L2;
+                if (!rev_seq2) {
+                    for (int j = 0; j < L2; ++j) { const int a2 = aa2[j]; if (a2 < A_dim) srow[j] += w_seq * mrow[a2]; }
+                } else {
+                    for (int j = 0; j < L2; ++j) { const int a2 = aa2[L2 - 1 - j]; if (a2 < A_dim) srow[j] += w_seq * mrow[a2]; }
+                }
+            }
+        }
+        if (!V3.empty()) {
+            static thread_local std::vector<float> tmp_g3;
+            if (tmp_g3.size() < TOT) tmp_g3.resize(TOT);
+            msa_gemm_nt(q3_1, V3.data(), tmp_g3.data(), L1, L2, 20);
+            float* __restrict ov = out.vals.data(); const float* __restrict gv = tmp_g3.data();
+            for (size_t k = 0; k < TOT; ++k) ov[k] += w_3di * std::log(std::max(gv[k], 1e-12f));
+            trim_tl_vec(tmp_g3);
+        }
+        if (use_shared_pssm) {
+            float* __restrict ov = out.vals.data(); const float* __restrict spv = shared->s_pssm.data();
+            #pragma omp simd
+            for (size_t k = 0; k < TOT; ++k) ov[k] += w_pssm * spv[k];
+        } else if (!Vp.empty()) {
+            static thread_local std::vector<float> tmp_gp;
+            if (tmp_gp.size() < TOT) tmp_gp.resize(TOT);
+            msa_gemm_nt(qp_1, Vp.data(), tmp_gp.data(), L1, L2, 20);
+            float* __restrict ov = out.vals.data(); const float* __restrict gv = tmp_gp.data();
+            for (size_t k = 0; k < TOT; ++k) ov[k] += w_pssm * std::log(std::max(gv[k], 1e-12f));
+            trim_tl_vec(tmp_gp);
+        }
+    } else {
+        for (int i = 0; i < L1; ++i) {
+            float* srow = out.vals.data() + out.row_off[i];
+            int lo = out.jlo[i], hi = out.jhi[i];
+            for (int j = lo; j <= hi; ++j) srow[j - lo] += score_pair_channels(i, j);
         }
     }
 
@@ -1051,7 +1354,7 @@ static void compute_multichannel_scores_banded(
                 } else {
                     float sc = score_pair_channels(i, j);
                     if (has_emb) {
-                        sc += (w_emb * active_sink->w_evt) * (active_sink->eval(E1.data(), E2.data(), D_emb, i, j) + emb_shift);
+                        if (active_sink) sc += (w_emb * active_sink->w_evt) * (active_sink->eval(act_E1, act_E2, D_emb, i, j) + emb_shift);
                     }
                     ka_samp.push_back((double)sc);
                 }
@@ -1347,7 +1650,34 @@ static SparsePost run_biaffine_pair_hmm_checkpointed(
 
 // Zero-malloc contiguous flat 5-state Bi-Affine Forward-Backward for standard pairs (L1*L2 <= 250,000 => <= 6 MB/thread):
 // Mathematically identical to checkpointed Forward-Backward, 5-10x faster by avoiding per-row heap allocations!
-static SparsePost run_biaffine_pair_hmm_flat(
+
+// Zero-Transcendental-Inner-Loop Row-Scaled Float64 SIMD 5-State Bi-Affine Pair-HMM Forward-Backward
+// + Block-Permuted Forward LogZ:
+// Replaces 32 scalar log1pf(expf(-diff)) calls per cell with 1 vectorized row exp() + pure SIMD FMA,
+// using thread_local scratch memory (0 per-edge heap allocations; fM-only storage when em_out == nullptr).
+struct ScaledPairHMMScratch {
+    std::vector<float> fM, fI1, fD1, fI2, fD2;
+    std::vector<double> phi;
+    std::vector<double> rM_p, rI1_p, rD1_p, rI2_p, rD2_p;
+    std::vector<double> rM_c, rI1_c, rD1_c, rI2_c, rD2_c;
+    std::vector<double> bM_n, bI1_n, bD1_n, bI2_n, bD2_n;
+    std::vector<double> bM_c, bI1_c, bD1_c, bI2_c, bD2_c;
+    std::vector<double> em_row, md_buf, vp_buf;
+    std::vector<std::vector<std::pair<int, float>>> row_entries;
+    void trim_large() {
+        trim_tl_vec(fM, 1ULL << 20);
+        if (!fI1.empty()) std::vector<float>().swap(fI1);
+        if (!fD1.empty()) std::vector<float>().swap(fD1);
+        if (!fI2.empty()) std::vector<float>().swap(fI2);
+        if (!fD2.empty()) std::vector<float>().swap(fD2);
+    }
+};
+struct ScaledScratchTrimGuard {
+    ScaledPairHMMScratch& ws;
+    ~ScaledScratchTrimGuard() { ws.trim_large(); }
+};
+
+static inline __attribute__((always_inline)) SparsePost run_biaffine_pair_hmm_flat_impl(
     const BandedScores& S,
     const PairHMMParams& prm,
     float prune_eta = 1e-3f,
@@ -1359,140 +1689,315 @@ static SparsePost run_biaffine_pair_hmm_flat(
     sp.row_ptr.assign(L1 + 1, 0);
     if (L1 <= 0 || L2 <= 0) return sp;
 
-    static constexpr float NEG_INF = -1e30f;
+    const float d1_f = std::clamp(prm.delta1, 1e-5f, 0.24f);
+    const float d2_f = std::clamp(prm.delta2, 1e-6f, 0.12f);
+    const float e1_f = std::clamp(prm.eps1,   0.02f, 0.985f);
+    const float e2_f = std::clamp(prm.eps2,   0.50f, 0.995f);
+    const double p_d1 = (double)d1_f, p_d2 = (double)d2_f;
+    const double p_e1 = (double)e1_f, p_e2 = (double)e2_f;
+    const double p_1m = 1.0 - p_e1,   p_2m = 1.0 - p_e2;
+    const double p_mm = (double)std::max(0.05f, 1.0f - 2.0f * (d1_f + d2_f));
+    const double f64_exact_span_entry = -std::log(std::numeric_limits<double>::min()) - (double)std::numeric_limits<double>::digits * std::log(2.0);
+    if (-(std::log(p_d2) + (double)(L2 - 1) * std::log(p_e2)) > f64_exact_span_entry) {
+        return run_biaffine_pair_hmm_checkpointed(S, prm, prune_eta, em_out);
+    }
+
     const int W = L2 + 1;
     const size_t SZ = (size_t)(L1 + 1) * W;
-
-    float d1 = std::clamp(prm.delta1, 1e-5f, 0.24f);
-    float d2 = std::clamp(prm.delta2, 1e-6f, 0.12f);
-    float e1 = std::clamp(prm.eps1, 0.02f, 0.985f);
-    float e2 = std::clamp(prm.eps2, 0.50f, 0.995f);
-
-    float ld1 = std::log(d1), ld2 = std::log(d2);
-    float log_e1 = std::log(e1), log_1me1 = std::log(1.0f - e1);
-    float log_e2 = std::log(e2), log_1me2 = std::log(1.0f - e2);
-    float log_mm = std::log(std::max(0.05f, 1.0f - 2.0f * (d1 + d2)));
-
-    std::vector<float> fM(SZ, NEG_INF), fI1(SZ, NEG_INF), fD1(SZ, NEG_INF), fI2(SZ, NEG_INF), fD2(SZ, NEG_INF);
-    fM[0] = 0.0f;
-    for (int i = 1; i <= L1; ++i) {
-        fI1[(size_t)i * W] = ld1 + log_e1 * (i - 1);
-        fI2[(size_t)i * W] = ld2 + log_e2 * (i - 1);
+    const bool need_em = (em_out != nullptr);
+    static thread_local ScaledPairHMMScratch ws;
+    ScaledScratchTrimGuard ws_guard{ws};
+    if (ws.fM.size() < SZ) ws.fM.resize(SZ);
+    if (need_em) {
+        if (ws.fI1.size() < SZ) { ws.fI1.resize(SZ); ws.fD1.resize(SZ); ws.fI2.resize(SZ); ws.fD2.resize(SZ); }
     }
+    if ((int)ws.phi.size() < L1 + 1) ws.phi.resize(L1 + 1);
+    auto ensure_w = [&](std::vector<double>& v) { if ((int)v.size() < W) v.resize(W); };
+    ensure_w(ws.rM_p); ensure_w(ws.rI1_p); ensure_w(ws.rD1_p); ensure_w(ws.rI2_p); ensure_w(ws.rD2_p);
+    ensure_w(ws.rM_c); ensure_w(ws.rI1_c); ensure_w(ws.rD1_c); ensure_w(ws.rI2_c); ensure_w(ws.rD2_c);
+    ensure_w(ws.bM_n); ensure_w(ws.bI1_n); ensure_w(ws.bD1_n); ensure_w(ws.bI2_n); ensure_w(ws.bD2_n);
+    ensure_w(ws.bM_c); ensure_w(ws.bI1_c); ensure_w(ws.bD1_c); ensure_w(ws.bI2_c); ensure_w(ws.bD2_c);
+    ensure_w(ws.em_row); ensure_w(ws.md_buf); ensure_w(ws.vp_buf);
+    if ((int)ws.row_entries.size() < L1) ws.row_entries.resize(L1);
+    for (int i = 0; i < L1; ++i) ws.row_entries[i].clear();
+
+    // Row 0 initialization (Phi_0 = 0.0)
+    ws.phi[0] = 0.0;
+    std::fill(ws.rM_p.begin(),  ws.rM_p.begin() + W,  0.0);
+    std::fill(ws.rI1_p.begin(), ws.rI1_p.begin() + W, 0.0);
+    std::fill(ws.rI2_p.begin(), ws.rI2_p.begin() + W, 0.0);
+    ws.rM_p[0] = 1.0;
+    ws.rD1_p[0] = 0.0; ws.rD2_p[0] = 0.0;
+    double pw1 = p_d1, pw2 = p_d2;
     for (int j = 1; j <= L2; ++j) {
-        fD1[j] = ld1 + log_e1 * (j - 1);
-        fD2[j] = ld2 + log_e2 * (j - 1);
+        ws.rD1_p[j] = pw1; pw1 *= p_e1;
+        ws.rD2_p[j] = pw2; pw2 *= p_e2;
     }
-
-    for (int i = 1; i <= L1; ++i) {
-        size_t rc = (size_t)i * W, rp = (size_t)(i - 1) * W;
-        const float* srow = S.row_ptr(i - 1);
-        for (int j = 1; j <= L2; ++j) {
-            size_t idx = rc + j, diag = rp + (j - 1), up = rp + j, lf = rc + (j - 1);
-            fM[idx] = srow[j - 1] + logaddexp5(
-                fM[diag] + log_mm, fI1[diag] + log_1me1, fD1[diag] + log_1me1,
-                fI2[diag] + log_1me2, fD2[diag] + log_1me2
-            );
-            fI1[idx] = fast_logaddexp(fM[up] + ld1, fI1[up] + log_e1);
-            fI2[idx] = fast_logaddexp(fM[up] + ld2, fI2[up] + log_e2);
-            fD1[idx] = fast_logaddexp(fM[lf] + ld1, fD1[lf] + log_e1);
-            fD2[idx] = fast_logaddexp(fM[lf] + ld2, fD2[lf] + log_e2);
+    for (int j = 0; j < W; ++j) ws.fM[j] = (float)ws.rM_p[j];
+    if (need_em) {
+        for (int j = 0; j < W; ++j) {
+            ws.fI1[j] = (float)ws.rI1_p[j]; ws.fD1[j] = (float)ws.rD1_p[j];
+            ws.fI2[j] = (float)ws.rI2_p[j]; ws.fD2[j] = (float)ws.rD2_p[j];
         }
     }
 
-    float logZ = logaddexp5(fM[SZ - 1], fI1[SZ - 1], fD1[SZ - 1], fI2[SZ - 1], fD2[SZ - 1]);
-    std::vector<float> bM_nxt(W, NEG_INF), bI1_nxt(W, NEG_INF), bD1_nxt(W, NEG_INF), bI2_nxt(W, NEG_INF), bD2_nxt(W, NEG_INF);
-    std::vector<float> bM_cur(W, NEG_INF), bI1_cur(W, NEG_INF), bD1_cur(W, NEG_INF), bI2_cur(W, NEG_INF), bD2_cur(W, NEG_INF);
+    const double f64_exact_span = -std::log(std::numeric_limits<double>::min()) - (double)std::numeric_limits<double>::digits * std::log(2.0);
+    // Exact IEEE-754 binary32 normal dynamic range for normalized [0,1] stored forward rows (-ln(FLT_MIN) - 24*ln(2) - ln(1/P_CUT)):
+    // whenever log(p_scale) exceeds this bound, delegate to exact log-space checkpointed FB so no posterior > P_CUT can underflow float storage.
+    constexpr double P_CUT_GUARD = 1e-5;
+    const double f32_post_span = -std::log((double)std::numeric_limits<float>::min()) - (double)std::numeric_limits<float>::digits * std::log(2.0) - std::log(1.0 / P_CUT_GUARD);
+    // Forward Pass: i = 1 .. L1
+    for (int i = 1; i <= L1; ++i) {
+        const float* __restrict srow = S.row_ptr(i - 1);
+        float smax_f = -std::numeric_limits<float>::infinity();
+        for (int j = 0; j < L2; ++j) if (srow[j] > smax_f) smax_f = srow[j];
+        if (smax_f < -20.0f) smax_f = -20.0f;
+        const double sig_i = (double)smax_f;
+        const double inv_em = std::exp(-sig_i);
+        double* __restrict emr = ws.em_row.data();
+        #pragma omp simd
+        for (int j = 0; j < L2; ++j) emr[j] = std::exp((double)srow[j] - sig_i);
 
-    bM_nxt[L2] = bI1_nxt[L2] = bD1_nxt[L2] = bI2_nxt[L2] = bD2_nxt[L2] = 0.0f;
-    for (int j = L2 - 1; j >= 0; --j) {
-        bM_nxt[j]  = fast_logaddexp(ld1 + bD1_nxt[j + 1], ld2 + bD2_nxt[j + 1]);
-        bD1_nxt[j] = log_e1 + bD1_nxt[j + 1];
-        bD2_nxt[j] = log_e2 + bD2_nxt[j + 1];
+        const double* __restrict pm  = ws.rM_p.data();
+        const double* __restrict pi1 = ws.rI1_p.data();
+        const double* __restrict pd1 = ws.rD1_p.data();
+        const double* __restrict pi2 = ws.rI2_p.data();
+        const double* __restrict pd2 = ws.rD2_p.data();
+        double* __restrict cm  = ws.rM_c.data();
+        double* __restrict ci1 = ws.rI1_c.data();
+        double* __restrict cd1 = ws.rD1_c.data();
+        double* __restrict ci2 = ws.rI2_c.data();
+        double* __restrict cd2 = ws.rD2_c.data();
+
+        cm[0] = 0.0; cd1[0] = 0.0; cd2[0] = 0.0;
+        ci1[0] = (p_d1 * pm[0] + p_e1 * pi1[0]) * inv_em;
+        ci2[0] = (p_d2 * pm[0] + p_e2 * pi2[0]) * inv_em;
+
+        const double d1_ie = p_d1 * inv_em, e1_ie = p_e1 * inv_em;
+        const double d2_ie = p_d2 * inv_em, e2_ie = p_e2 * inv_em;
+        #pragma omp simd
+        for (int j = 1; j <= L2; ++j) {
+            const double dsum = p_mm * pm[j - 1] + p_1m * (pi1[j - 1] + pd1[j - 1]) + p_2m * (pi2[j - 1] + pd2[j - 1]);
+            cm[j]  = emr[j - 1] * dsum;
+            ci1[j] = d1_ie * pm[j] + e1_ie * pi1[j];
+            ci2[j] = d2_ie * pm[j] + e2_ie * pi2[j];
+        }
+
+        double fd1 = 0.0, fd2 = 0.0;
+        double rmx = std::max(ci1[0], ci2[0]);
+        for (int j = 1; j <= L2; ++j) {
+            const double m_l = cm[j - 1];
+            fd1 = p_d1 * m_l + p_e1 * fd1;
+            fd2 = p_d2 * m_l + p_e2 * fd2;
+            cd1[j] = fd1;
+            cd2[j] = fd2;
+            const double m_hi = std::max(cm[j], std::max(ci1[j], ci2[j]));
+            const double d_hi = std::max(fd1, fd2);
+            if (m_hi > rmx) rmx = m_hi;
+            if (d_hi > rmx) rmx = d_hi;
+        }
+
+        double phi_i = ws.phi[i - 1] + sig_i;
+        if (!std::isfinite(rmx)) return run_biaffine_pair_hmm_checkpointed(S, prm, prune_eta, em_out);
+        if (rmx > 0.0) {
+            const double inv_r = 1.0 / rmx;
+            phi_i += std::log(rmx);
+            #pragma omp simd
+            for (int j = 0; j <= L2; ++j) {
+                cm[j] *= inv_r; ci1[j] *= inv_r; cd1[j] *= inv_r; ci2[j] *= inv_r; cd2[j] *= inv_r;
+            }
+        }
+        ws.phi[i] = phi_i;
+        // Exact IEEE-754 binary64 dynamic-range guard (-ln(DBL_MIN) - 53*ln(2) from <limits>, zero heuristics):
+        // If the entry gap spine would underflow binary64 normal precision, delegate immediately to exact log-space FB.
+        const double spine_log_i = 2.0 * std::log(p_d2) + (double)(i - 1 + L2 - 1) * std::log(p_e2);
+        if (phi_i - spine_log_i > f64_exact_span) {
+            return run_biaffine_pair_hmm_checkpointed(S, prm, prune_eta, em_out);
+        }
+        const size_t rc = (size_t)i * W;
+        float* __restrict fm_dst = ws.fM.data() + rc;
+        #pragma omp simd
+        for (int j = 0; j < W; ++j) fm_dst[j] = (float)cm[j];
+        if (need_em) {
+            float* __restrict fi1_dst = ws.fI1.data() + rc;
+            float* __restrict fd1_dst = ws.fD1.data() + rc;
+            float* __restrict fi2_dst = ws.fI2.data() + rc;
+            float* __restrict fd2_dst = ws.fD2.data() + rc;
+            #pragma omp simd
+            for (int j = 0; j < W; ++j) {
+                fi1_dst[j] = (float)ci1[j]; fd1_dst[j] = (float)cd1[j];
+                fi2_dst[j] = (float)ci2[j]; fd2_dst[j] = (float)cd2[j];
+            }
+        }
+        std::swap(ws.rM_p, ws.rM_c); std::swap(ws.rI1_p, ws.rI1_c); std::swap(ws.rD1_p, ws.rD1_c);
+        std::swap(ws.rI2_p, ws.rI2_c); std::swap(ws.rD2_p, ws.rD2_c);
     }
 
-    std::vector<std::vector<std::pair<int, float>>> row_entries(L1);
+    const double z_last = ws.rM_p[L2] + ws.rI1_p[L2] + ws.rD1_p[L2] + ws.rI2_p[L2] + ws.rD2_p[L2];
+    if (!(z_last > 0.0) || !std::isfinite(z_last)) {
+        return run_biaffine_pair_hmm_checkpointed(S, prm, prune_eta, em_out);
+    }
+    const double logZ_d = ws.phi[L1] + std::log(z_last);
+    const float logZ = (float)logZ_d;
+
+    // Backward Pass: row L1 initialization (Psi_{L1} = 0.0)
+    double psi_nxt = 0.0;
+    double* __restrict bMn  = ws.bM_n.data();
+    double* __restrict bI1n = ws.bI1_n.data();
+    double* __restrict bD1n = ws.bD1_n.data();
+    double* __restrict bI2n = ws.bI2_n.data();
+    double* __restrict bD2n = ws.bD2_n.data();
+    bMn[L2] = bI1n[L2] = bD1n[L2] = bI2n[L2] = bD2n[L2] = 1.0;
+    for (int j = L2 - 1; j >= 0; --j) {
+        bI1n[j] = 0.0; bI2n[j] = 0.0;
+        bD1n[j] = p_e1 * bD1n[j + 1];
+        bD2n[j] = p_e2 * bD2n[j + 1];
+        bMn[j]  = p_d1 * bD1n[j + 1] + p_d2 * bD2n[j + 1];
+    }
+
     double sum_max_p = 0.0, sum_exp_s = 0.0;
     double c_mm = 0, c_mg1 = 0, c_g1g1 = 0, c_g1m = 0, c_mg2 = 0, c_g2g2 = 0, c_g2m = 0;
+    constexpr double P_CUT = 1e-5;
 
-    // Row i = L1
+    // Extract row i = L1 posteriors
     {
-        size_t rc = (size_t)L1 * W;
-        const float* srow = S.row_ptr(L1 - 1);
+        if (-std::log(z_last) > f32_post_span) {
+            return run_biaffine_pair_hmm_checkpointed(S, prm, prune_eta, em_out);
+        }
+        const double p_scale = 1.0 / z_last;
+        const float* __restrict fmr = ws.fM.data() + (size_t)L1 * W;
+        const float* __restrict srow = S.row_ptr(L1 - 1);
         float rmax = 0.0f;
-        std::vector<std::pair<int, float>> tmp;
+        auto& tmp = ws.row_entries[L1 - 1];
         for (int j = 1; j <= L2; ++j) {
-            float lp = fM[rc + j] + bM_nxt[j] - logZ;
-            if (lp > -14.0f) {
-                float p = std::exp(lp);
-                if (p > 1e-5f) {
-                    tmp.push_back({j - 1, p});
-                    sum_exp_s += (double)p * (double)srow[j - 1];
-                    if (p > rmax) rmax = p;
-                }
+            const double pd = (double)fmr[j] * bMn[j] * p_scale;
+            if (pd > P_CUT) {
+                const float pf = (float)pd;
+                tmp.push_back({j - 1, pf});
+                sum_exp_s += pd * (double)srow[j - 1];
+                if (pf > rmax) rmax = pf;
             }
         }
         sum_max_p += rmax;
-        row_entries[L1 - 1] = std::move(tmp);
     }
 
     for (int i = L1 - 1; i >= 1; --i) {
-        std::fill(bM_cur.begin(), bM_cur.end(), NEG_INF);
-        std::fill(bI1_cur.begin(), bI1_cur.end(), NEG_INF);
-        std::fill(bD1_cur.begin(), bD1_cur.end(), NEG_INF);
-        std::fill(bI2_cur.begin(), bI2_cur.end(), NEG_INF);
-        std::fill(bD2_cur.begin(), bD2_cur.end(), NEG_INF);
+        const float* __restrict s_nxt = S.row_ptr(i);
+        float smax_f = -std::numeric_limits<float>::infinity();
+        for (int j = 0; j < L2; ++j) if (s_nxt[j] > smax_f) smax_f = s_nxt[j];
+        if (smax_f < -20.0f) smax_f = -20.0f;
+        const double sig_n = (double)smax_f;
+        const double inv_em = std::exp(-sig_n);
 
-        const float* s_nxt = S.row_ptr(i);
-        bM_cur[L2]  = fast_logaddexp(ld1 + bI1_nxt[L2], ld2 + bI2_nxt[L2]);
-        bI1_cur[L2] = log_e1 + bI1_nxt[L2];
-        bI2_cur[L2] = log_e2 + bI2_nxt[L2];
+        bMn  = ws.bM_n.data(); bI1n = ws.bI1_n.data(); bD1n = ws.bD1_n.data(); bI2n = ws.bI2_n.data(); bD2n = ws.bD2_n.data();
+        double* __restrict bMc  = ws.bM_c.data();
+        double* __restrict bI1c = ws.bI1_c.data();
+        double* __restrict bD1c = ws.bD1_c.data();
+        double* __restrict bI2c = ws.bI2_c.data();
+        double* __restrict bD2c = ws.bD2_c.data();
+        double* __restrict mdb  = ws.md_buf.data();
+        double* __restrict vpb  = ws.vp_buf.data();
 
-        size_t rc = (size_t)i * W;
+        bMc[0] = bI1c[0] = bD1c[0] = bI2c[0] = bD2c[0] = 0.0;
+        bD1c[L2] = 0.0; bD2c[L2] = 0.0;
+        bI1c[L2] = (p_e1 * inv_em) * bI1n[L2];
+        bI2c[L2] = (p_e2 * inv_em) * bI2n[L2];
+        bMc[L2]  = (p_d1 * inv_em) * bI1n[L2] + (p_d2 * inv_em) * bI2n[L2];
+
+        const double d1_ie = p_d1 * inv_em, e1_ie = p_e1 * inv_em;
+        const double d2_ie = p_d2 * inv_em, e2_ie = p_e2 * inv_em;
+        #pragma omp simd
+        for (int j = 1; j < L2; ++j) {
+            const double md = std::exp((double)s_nxt[j] - sig_n) * bMn[j + 1];
+            mdb[j]  = md;
+            bI1c[j] = p_1m * md + e1_ie * bI1n[j];
+            bI2c[j] = p_2m * md + e2_ie * bI2n[j];
+            vpb[j]  = p_mm * md + d1_ie * bI1n[j] + d2_ie * bI2n[j];
+        }
+
+        double bd1 = 0.0, bd2 = 0.0;
+        double bmx = std::max(bMc[L2], std::max(bI1c[L2], bI2c[L2]));
         for (int j = L2 - 1; j >= 1; --j) {
-            float m_diag = s_nxt[j] + bM_nxt[j + 1];
-            bM_cur[j]  = logaddexp5(log_mm + m_diag, ld1 + bI1_nxt[j], ld1 + bD1_cur[j + 1], ld2 + bI2_nxt[j], ld2 + bD2_cur[j + 1]);
-            bI1_cur[j] = fast_logaddexp(log_1me1 + m_diag, log_e1 + bI1_nxt[j]);
-            bD1_cur[j] = fast_logaddexp(log_1me1 + m_diag, log_e1 + bD1_cur[j + 1]);
-            bI2_cur[j] = fast_logaddexp(log_1me2 + m_diag, log_e2 + bI2_nxt[j]);
-            bD2_cur[j] = fast_logaddexp(log_1me2 + m_diag, log_e2 + bD2_cur[j + 1]);
+            // Exact Backward order: bMc[j] transitions right to bD1c[j + 1] (current bd1) BEFORE bd1 steps to column j!
+            const double bm = vpb[j] + p_d1 * bd1 + p_d2 * bd2;
+            bMc[j] = bm;
+            const double md = mdb[j];
+            bd1 = p_1m * md + p_e1 * bd1;
+            bd2 = p_2m * md + p_e2 * bd2;
+            bD1c[j] = bd1;
+            bD2c[j] = bd2;
+            const double m_hi = std::max(bm, std::max(bI1c[j], bI2c[j]));
+            const double d_hi = std::max(bd1, bd2);
+            if (m_hi > bmx) bmx = m_hi;
+            if (d_hi > bmx) bmx = d_hi;
+        }
 
-            if (em_out) {
-                size_t idx = rc + j;
-                float fm = fM[idx];
-                if (fm > NEG_INF * 0.5f) {
-                    c_mm  += std::exp(std::min(0.0f, fm + log_mm + m_diag - logZ));
-                    c_mg1 += std::exp(std::min(0.0f, fm + ld1 + bI1_nxt[j] - logZ)) + std::exp(std::min(0.0f, fm + ld1 + bD1_cur[j + 1] - logZ));
-                    c_mg2 += std::exp(std::min(0.0f, fm + ld2 + bI2_nxt[j] - logZ)) + std::exp(std::min(0.0f, fm + ld2 + bD2_cur[j + 1] - logZ));
-                }
-                if (fI1[idx] > NEG_INF * 0.5f) { c_g1g1 += std::exp(std::min(0.0f, fI1[idx] + log_e1 + bI1_nxt[j] - logZ)); c_g1m += std::exp(std::min(0.0f, fI1[idx] + log_1me1 + m_diag - logZ)); }
-                if (fD1[idx] > NEG_INF * 0.5f) { c_g1g1 += std::exp(std::min(0.0f, fD1[idx] + log_e1 + bD1_cur[j + 1] - logZ)); c_g1m += std::exp(std::min(0.0f, fD1[idx] + log_1me1 + m_diag - logZ)); }
-                if (fI2[idx] > NEG_INF * 0.5f) { c_g2g2 += std::exp(std::min(0.0f, fI2[idx] + log_e2 + bI2_nxt[j] - logZ)); c_g2m += std::exp(std::min(0.0f, fI2[idx] + log_1me2 + m_diag - logZ)); }
-                if (fD2[idx] > NEG_INF * 0.5f) { c_g2g2 += std::exp(std::min(0.0f, fD2[idx] + log_e2 + bD2_cur[j + 1] - logZ)); c_g2m += std::exp(std::min(0.0f, fD2[idx] + log_1me2 + m_diag - logZ)); }
+        // Note: EM counts on step i -> i+1 use un-renormalized b*c (at provisional scale psi_tilde = psi_nxt + sig_n)!
+        const double psi_tilde = psi_nxt + sig_n;
+        const double rspine_log_i = 2.0 * std::log(p_d2) + (double)(L1 - i + L2 - 1) * std::log(p_e2);
+        const double log_emsc = ws.phi[i] + psi_tilde - logZ_d;
+        if (psi_tilde - rspine_log_i > f64_exact_span || log_emsc > f32_post_span) {
+            return run_biaffine_pair_hmm_checkpointed(S, prm, prune_eta, em_out);
+        }
+        if (need_em) {
+            const size_t rc = (size_t)i * W;
+            const double em_sc = std::exp(log_emsc);
+            const float* __restrict fMr  = ws.fM.data()  + rc;
+            const float* __restrict fI1r = ws.fI1.data() + rc;
+            const float* __restrict fD1r = ws.fD1.data() + rc;
+            const float* __restrict fI2r = ws.fI2.data() + rc;
+            const float* __restrict fD2r = ws.fD2.data() + rc;
+            for (int j = L2 - 1; j >= 1; --j) {
+                const double md = mdb[j];
+                const double fm = (double)fMr[j] * em_sc;
+                c_mm  += fm * (p_mm * md);
+                c_mg1 += fm * (d1_ie * bI1n[j] + p_d1 * bD1c[j + 1]);
+                c_mg2 += fm * (d2_ie * bI2n[j] + p_d2 * bD2c[j + 1]);
+                const double fi1 = (double)fI1r[j] * em_sc, fd1_v = (double)fD1r[j] * em_sc;
+                c_g1g1 += fi1 * (e1_ie * bI1n[j]) + fd1_v * (p_e1 * bD1c[j + 1]);
+                c_g1m  += (fi1 + fd1_v) * (p_1m * md);
+                const double fi2 = (double)fI2r[j] * em_sc, fd2_v = (double)fD2r[j] * em_sc;
+                c_g2g2 += fi2 * (e2_ie * bI2n[j]) + fd2_v * (p_e2 * bD2c[j + 1]);
+                c_g2m  += (fi2 + fd2_v) * (p_2m * md);
             }
         }
 
-        const float* srow = S.row_ptr(i - 1);
+        double psi_cur = psi_tilde;
+        if (!std::isfinite(bmx)) return run_biaffine_pair_hmm_checkpointed(S, prm, prune_eta, em_out);
+        if (bmx > 0.0) {
+            const double inv_b = 1.0 / bmx;
+            psi_cur += std::log(bmx);
+            #pragma omp simd
+            for (int j = 1; j <= L2; ++j) {
+                bMc[j] *= inv_b; bI1c[j] *= inv_b; bD1c[j] *= inv_b; bI2c[j] *= inv_b; bD2c[j] *= inv_b;
+            }
+        }
+
+        const double log_pscale = ws.phi[i] + psi_cur - logZ_d;
+        if (psi_cur - rspine_log_i > f64_exact_span || log_pscale > f32_post_span) {
+            return run_biaffine_pair_hmm_checkpointed(S, prm, prune_eta, em_out);
+        }
+        const double p_scale = std::exp(log_pscale);
+        const float* __restrict fmr = ws.fM.data() + (size_t)i * W;
+        const float* __restrict srow = S.row_ptr(i - 1);
         float rmax = 0.0f;
-        std::vector<std::pair<int, float>> tmp;
+        auto& tmp = ws.row_entries[i - 1];
         for (int j = 1; j <= L2; ++j) {
-            float lp = fM[rc + j] + bM_cur[j] - logZ;
-            if (lp > -14.0f) {
-                float p = std::exp(lp);
-                if (p > 1e-5f) {
-                    tmp.push_back({j - 1, p});
-                    sum_exp_s += (double)p * (double)srow[j - 1];
-                    if (p > rmax) rmax = p;
-                }
+            const double pd = (double)fmr[j] * bMc[j] * p_scale;
+            if (pd > P_CUT) {
+                const float pf = (float)pd;
+                tmp.push_back({j - 1, pf});
+                sum_exp_s += pd * (double)srow[j - 1];
+                if (pf > rmax) rmax = pf;
             }
         }
         sum_max_p += rmax;
-        row_entries[i - 1] = std::move(tmp);
-        std::swap(bM_nxt, bM_cur); std::swap(bI1_nxt, bI1_cur); std::swap(bD1_nxt, bD1_cur);
-        std::swap(bI2_nxt, bI2_cur); std::swap(bD2_nxt, bD2_cur);
+        psi_nxt = psi_cur;
+        std::swap(ws.bM_n, ws.bM_c); std::swap(ws.bI1_n, ws.bI1_c); std::swap(ws.bD1_n, ws.bD1_c);
+        std::swap(ws.bI2_n, ws.bI2_c); std::swap(ws.bD2_n, ws.bD2_c);
     }
 
-    if (em_out) {
+    if (need_em) {
         em_out->m_to_m += c_mm; em_out->m_to_g1 += c_mg1; em_out->g1_to_g1 += c_g1g1; em_out->g1_to_m += c_g1m;
         em_out->m_to_g2 += c_mg2; em_out->g2_to_g2 += c_g2g2; em_out->g2_to_m += c_g2m;
     }
@@ -1501,7 +2006,7 @@ static SparsePost run_biaffine_pair_hmm_flat(
     sp.mean_max_p = (float)(sum_max_p / L1);
     sp.exp_score_per_res = (float)(sum_exp_s / (double)std::max(1, std::min(L1, L2)));
     for (int i = 0; i < L1; ++i) {
-        auto& vec = row_entries[i];
+        auto& vec = ws.row_entries[i];
         if (!vec.empty()) {
             float tot = 0.0f;
             for (auto& kv : vec) tot += kv.second;
@@ -1521,8 +2026,24 @@ static SparsePost run_biaffine_pair_hmm_flat(
     return sp;
 }
 
-// Ultra-fast O(L2)-RAM forward-only 5-state Bi-Affine Pair-HMM logZ on a full score matrix
-// with columns reordered into contiguous blocks specified by (b_start[0..B-1], b_len[0..B-1]).
+__attribute__((noinline))
+static SparsePost run_biaffine_pair_hmm_flat_scalar(const BandedScores& S, const PairHMMParams& prm, float prune_eta = 1e-3f, PairEMCounts* em_out = nullptr) {
+    return run_biaffine_pair_hmm_flat_impl(S, prm, prune_eta, em_out);
+}
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((noinline, target("avx2")))
+static SparsePost run_biaffine_pair_hmm_flat_avx2(const BandedScores& S, const PairHMMParams& prm, float prune_eta = 1e-3f, PairEMCounts* em_out = nullptr) {
+    return run_biaffine_pair_hmm_flat_impl(S, prm, prune_eta, em_out);
+}
+#endif
+static SparsePost run_biaffine_pair_hmm_flat(const BandedScores& S, const PairHMMParams& prm, float prune_eta = 1e-3f, PairEMCounts* em_out = nullptr) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    static const bool has_avx2 = __builtin_cpu_supports("avx2");
+    if (has_avx2) return run_biaffine_pair_hmm_flat_avx2(S, prm, prune_eta, em_out);
+#endif
+    return run_biaffine_pair_hmm_flat_scalar(S, prm, prune_eta, em_out);
+}
+
 static float forward_logz_block_perm(
     const BandedScores& S,
     const int* b_start, const int* b_len, int B,
@@ -1531,49 +2052,42 @@ static float forward_logz_block_perm(
     const int L1 = S.L1, L2 = S.L2;
     if (L1 <= 0 || L2 <= 0) return 0.0f;
     static constexpr float NEG_INF = -1e30f;
-    float d1 = std::clamp(prm.delta1, 1e-5f, 0.24f);
-    float d2 = std::clamp(prm.delta2, 1e-6f, 0.12f);
-    float e1 = std::clamp(prm.eps1, 0.02f, 0.985f);
-    float e2 = std::clamp(prm.eps2, 0.50f, 0.995f);
-    float ld1 = std::log(d1), ld2 = std::log(d2);
-    float log_e1 = std::log(e1), log_1me1 = std::log(1.0f - e1);
-    float log_e2 = std::log(e2), log_1me2 = std::log(1.0f - e2);
-    float log_mm = std::log(std::max(0.05f, 1.0f - 2.0f * (d1 + d2)));
-
+    const float d1 = std::clamp(prm.delta1, 1e-5f, 0.24f);
+    const float d2 = std::clamp(prm.delta2, 1e-6f, 0.12f);
+    const float e1 = std::clamp(prm.eps1,   0.02f, 0.985f);
+    const float e2 = std::clamp(prm.eps2,   0.50f, 0.995f);
+    const float ld1 = std::log(d1), ld2 = std::log(d2);
+    const float log_e1 = std::log(e1), log_1me1 = std::log(1.0f - e1);
+    const float log_e2 = std::log(e2), log_1me2 = std::log(1.0f - e2);
+    const float log_mm = std::log(std::max(0.05f, 1.0f - 2.0f * (d1 + d2)));
     const int W = L2 + 1;
     std::vector<float> pM(W, NEG_INF), pI1(W, NEG_INF), pD1(W, NEG_INF), pI2(W, NEG_INF), pD2(W, NEG_INF);
     std::vector<float> cM(W, NEG_INF), cI1(W, NEG_INF), cD1(W, NEG_INF), cI2(W, NEG_INF), cD2(W, NEG_INF);
     pM[0] = 0.0f;
-    for (int j = 1; j <= L2; ++j) {
-        pD1[j] = ld1 + log_e1 * (j - 1);
-        pD2[j] = ld2 + log_e2 * (j - 1);
-    }
+    for (int j = 1; j <= L2; ++j) { pD1[j] = ld1 + log_e1 * (j - 1); pD2[j] = ld2 + log_e2 * (j - 1); }
     for (int i = 1; i <= L1; ++i) {
         cM[0] = NEG_INF; cD1[0] = NEG_INF; cD2[0] = NEG_INF;
-        cI1[0] = ld1 + log_e1 * (i - 1);
-        cI2[0] = ld2 + log_e2 * (i - 1);
+        cI1[0] = ld1 + log_e1 * (i - 1); cI2[0] = ld2 + log_e2 * (i - 1);
         const float* srow = S.row_ptr(i - 1);
         int j = 1;
         for (int b = 0; b < B; ++b) {
             const float* sb = srow + b_start[b];
-            int bl = b_len[b];
+            const int bl = b_len[b];
             for (int off = 0; off < bl; ++off, ++j) {
-                float m_prev = logaddexp5(
-                    pM[j - 1] + log_mm, pI1[j - 1] + log_1me1, pD1[j - 1] + log_1me1,
-                    pI2[j - 1] + log_1me2, pD2[j - 1] + log_1me2
-                );
-                cM[j] = sb[off] + m_prev;
+                const float m_prev = logaddexp5(pM[j - 1] + log_mm, pI1[j - 1] + log_1me1, pD1[j - 1] + log_1me1, pI2[j - 1] + log_1me2, pD2[j - 1] + log_1me2);
+                cM[j]  = sb[off] + m_prev;
                 cI1[j] = fast_logaddexp(pM[j] + ld1, pI1[j] + log_e1);
                 cI2[j] = fast_logaddexp(pM[j] + ld2, pI2[j] + log_e2);
                 cD1[j] = fast_logaddexp(cM[j - 1] + ld1, cD1[j - 1] + log_e1);
                 cD2[j] = fast_logaddexp(cM[j - 1] + ld2, cD2[j - 1] + log_e2);
             }
         }
-        std::swap(pM, cM); std::swap(pI1, cI1); std::swap(pD1, cD1);
-        std::swap(pI2, cI2); std::swap(pD2, cD2);
+        std::swap(pM, cM); std::swap(pI1, cI1); std::swap(pD1, cD1); std::swap(pI2, cI2); std::swap(pD2, cD2);
     }
     return logaddexp5(pM[L2], pI1[L2], pD1[L2], pI2[L2], pD2[L2]);
 }
+
+
 
 // High-level adaptive-band Pair-HMM driver:
 //   - For standard pairs (L1*L2 <= 4,000,000): exact unbanded checkpointed Forward-Backward!
@@ -1612,6 +2126,11 @@ static SparsePost run_adaptive_pair_hmm(
         : std::pair<int,int>{0, 0};
     int half_w = need_band ? 256 : 0;
 
+    SharedEdgeChannels auto_long_sh;
+    if (need_band && shared == nullptr && w_emb > 0.0f && D_emb > 0 && ((zp_f32_1 && zp_f32_2) || (zp_f16_1 && zp_f16_2))) {
+        build_shared_edge_channels(L1, L2, zp_f32_1, zp_f32_2, zp_f16_1, zp_f16_2, nullptr, nullptr, A_dim, D_emb, true, false, rev_seq2, auto_long_sh);
+        shared = &auto_long_sh;
+    }
     BandedScores S;
     SparsePost sp;
     PairEMCounts tmp_em;
@@ -1910,45 +2429,84 @@ static std::vector<SparsePost> run_sparse_consistency(
         res.exp_score_per_res = Puv.exp_score_per_res;
         res.row_ptr.resize(res.L1 + 1, 0);
 
-        res.col_idx.reserve((size_t)res.L1 * 6);
-        res.vals.reserve((size_t)res.L1 * 6);
-        std::vector<float> acc(res.L2, 0.0f);
-        std::vector<int> touched;
-        touched.reserve(64);
-        std::vector<std::pair<int, float>> rowv;
-        rowv.reserve(64);
+        res.col_idx.reserve((size_t)res.L1 * 8);
+        res.vals.reserve((size_t)res.L1 * 8);
+        static thread_local std::vector<float> acc_tl;
+        static thread_local std::vector<int> touched;
+        static thread_local std::vector<std::pair<int, float>> rowv;
+        if ((int)acc_tl.size() < res.L2) acc_tl.assign(res.L2, 0.0f);
+        float* __restrict acc = acc_tl.data();
+        const int L2_r = res.L2;
+        const bool use_dense_scan = (L2_r <= 2048); // L1-resident (<=8 KiB) dense clear vs O(nnz) sparse tracking on long genomes
         double sum_mx = 0.0;
 
         for (int i = 0; i < res.L1; ++i) {
-            touched.clear();
-            for (int p = Puv.row_ptr[i]; p < Puv.row_ptr[i + 1]; ++p) {
-                int j = Puv.col_idx[p];
-                if (acc[j] == 0.0f) touched.push_back(j);
-                acc[j] += w_self * Puv.vals[p];
-            }
-            for (const auto& t : tris) {
-                const SparsePost* Pux = std::get<1>(t);
-                const SparsePost* Pxv = std::get<2>(t);
-                float wt = std::get<3>(t);
-                for (int p1 = Pux->row_ptr[i]; p1 < Pux->row_ptr[i + 1]; ++p1) {
-                    int k = Pux->col_idx[p1];
-                    float v1 = wt * Pux->vals[p1];
-                    for (int p2 = Pxv->row_ptr[k]; p2 < Pxv->row_ptr[k + 1]; ++p2) {
-                        int j = Pxv->col_idx[p2];
-                        if (acc[j] == 0.0f) touched.push_back(j);
-                        acc[j] += v1 * Pxv->vals[p2];
-                    }
-                }
-            }
+            const int p0_uv = Puv.row_ptr[i], p1_uv = Puv.row_ptr[i + 1];
+            const int* __restrict c_uv = Puv.col_idx.data();
+            const float* __restrict v_uv = Puv.vals.data();
             rowv.clear();
             float rtot = 0.0f, rmx = 0.0f;
-            for (int j : touched) {
-                float val = acc[j] * inv_denom;
-                acc[j] = 0.0f;
-                if (val >= 5e-4f) {
-                    rowv.push_back({j, val});
-                    rtot += val;
-                    if (val > rmx) rmx = val;
+            if (use_dense_scan) {
+                for (int p = p0_uv; p < p1_uv; ++p) acc[c_uv[p]] += w_self * v_uv[p];
+                for (const auto& t : tris) {
+                    const SparsePost* Pux = std::get<1>(t);
+                    const SparsePost* Pxv = std::get<2>(t);
+                    const float wt = std::get<3>(t);
+                    const int* __restrict c_xv = Pxv->col_idx.data();
+                    const float* __restrict v_xv = Pxv->vals.data();
+                    for (int p1 = Pux->row_ptr[i]; p1 < Pux->row_ptr[i + 1]; ++p1) {
+                        const int k = Pux->col_idx[p1];
+                        const float v1 = wt * Pux->vals[p1];
+                        const int q0 = Pxv->row_ptr[k], q1 = Pxv->row_ptr[k + 1];
+                        for (int p2 = q0; p2 < q1; ++p2) acc[c_xv[p2]] += v1 * v_xv[p2];
+                    }
+                }
+                for (int j = 0; j < L2_r; ++j) {
+                    const float a_j = acc[j];
+                    if (a_j != 0.0f) {
+                        acc[j] = 0.0f;
+                        const float val = a_j * inv_denom;
+                        if (val >= 5e-4f) {
+                            rowv.push_back({j, val});
+                            rtot += val;
+                            if (val > rmx) rmx = val;
+                        }
+                    }
+                }
+            } else {
+                touched.clear();
+                for (int p = p0_uv; p < p1_uv; ++p) {
+                    const int j = c_uv[p];
+                    if (acc[j] == 0.0f) touched.push_back(j);
+                    acc[j] += w_self * v_uv[p];
+                }
+                for (const auto& t : tris) {
+                    const SparsePost* Pux = std::get<1>(t);
+                    const SparsePost* Pxv = std::get<2>(t);
+                    const float wt = std::get<3>(t);
+                    const int* __restrict c_xv = Pxv->col_idx.data();
+                    const float* __restrict v_xv = Pxv->vals.data();
+                    for (int p1 = Pux->row_ptr[i]; p1 < Pux->row_ptr[i + 1]; ++p1) {
+                        const int k = Pux->col_idx[p1];
+                        const float v1 = wt * Pux->vals[p1];
+                        const int q0 = Pxv->row_ptr[k], q1 = Pxv->row_ptr[k + 1];
+                        for (int p2 = q0; p2 < q1; ++p2) {
+                            const int j = c_xv[p2];
+                            if (acc[j] == 0.0f) touched.push_back(j);
+                            acc[j] += v1 * v_xv[p2];
+                        }
+                    }
+                }
+                std::sort(touched.begin(), touched.end());
+                for (int j : touched) {
+                    const float a_j = acc[j];
+                    acc[j] = 0.0f;
+                    const float val = a_j * inv_denom;
+                    if (val >= 5e-4f) {
+                        rowv.push_back({j, val});
+                        rtot += val;
+                        if (val > rmx) rmx = val;
+                    }
                 }
             }
             sum_mx += rmx;
@@ -1958,11 +2516,13 @@ static std::vector<SparsePost> run_sparse_consistency(
                 float tgt = rtot * (1.0f - prune_eta);
                 while (keep < rowv.size() && (csum < tgt || keep < 4)) { csum += rowv[keep].second; ++keep; }
                 rowv.resize(keep);
+                std::sort(rowv.begin(), rowv.end(), [](const auto& a, const auto& b){ return a.first < b.first; });
             }
-            std::sort(rowv.begin(), rowv.end(), [](const auto& a, const auto& b){ return a.first < b.first; });
             for (const auto& kv : rowv) { res.col_idx.push_back(kv.first); res.vals.push_back(kv.second); }
             res.row_ptr[i + 1] = (int)res.col_idx.size();
         }
+        trim_tl_vec(acc_tl);
+        trim_tl_vec(touched);
         res.mean_max_p = (res.L1 > 0) ? (float)(sum_mx / res.L1) : 0.0f;
         out[e] = std::move(res);
     }
@@ -1998,9 +2558,13 @@ static MEAAlignResult mea_dp_align_banded(
     // Fast 2-row rolling DP + flat uint8 traceback for unbanded full matrices (99.9% of merges, 10x faster, 5x less RAM!)
     if (C_band.is_full) {
         const size_t W = (size_t)(M2 + 1);
-        std::vector<uint8_t> tb((size_t)(M1 + 1) * W, 0);
+        static thread_local std::vector<uint8_t> tb;
+        static thread_local std::vector<float> p_dp, c_dp;
+        const size_t need_tb = (size_t)(M1 + 1) * W;
+        if (tb.size() < need_tb) tb.resize(need_tb);
+        tb[0] = 0;
         for (int j = 1; j <= M2; ++j) tb[j] = 3;
-        std::vector<float> p_dp(W, 0.0f), c_dp(W, 0.0f);
+        p_dp.assign(W, 0.0f); c_dp.assign(W, 0.0f);
         for (int i = 1; i <= M1; ++i) {
             uint8_t* trow = tb.data() + (size_t)i * W;
             trow[0] = 2;
@@ -2040,6 +2604,7 @@ static MEAAlignResult mea_dp_align_banded(
         }
         std::reverse(out.col_a.begin(), out.col_a.end());
         std::reverse(out.col_b.begin(), out.col_b.end());
+        trim_tl_vec(tb);
         return out;
     }
 
