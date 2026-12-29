@@ -987,8 +987,32 @@ def encode_proteins_esm35(
                 return encode_proteins_esm35_torch(offsets, aa_flat, device=device, weights_path=wpath, mmap_dir=mmap_dir)
             except RuntimeError:
                 pass
+        reason = "CUDA driver or runtime unavailable"
+        try:
+            import ctypes
+            from .engine import _load_native
+            lib = _load_native()
+            if hasattr(lib, "cladon_cuda_driver_diag"):
+                st_c, sm_maj, sm_min = ctypes.c_int(0), ctypes.c_int(0), ctypes.c_int(0)
+                lib.cladon_cuda_driver_diag(ctypes.byref(st_c), ctypes.byref(sm_maj), ctypes.byref(sm_min))
+                code = int(st_c.value)
+                if code == 0:
+                    reason = "libcuda.so.1 driver not found"
+                elif code == 2:
+                    reason = "no NVIDIA CUDA GPU detected"
+                elif code == 4:
+                    reason = (
+                        f"GPU compute capability sm_{sm_maj.value}{sm_min.value} is older than required NVIDIA Ampere sm_80 "
+                        f"(e.g., T4/V100) — falling back to zero-PyTorch CPU or install cladon[plm]"
+                    )
+                elif code == 3:
+                    reason = "CUDA driver initialization or context/OOM error"
+                elif code == 1:
+                    reason = "CUDA kernel load or GPU memory allocation (OOM) failed"
+        except Exception:
+            pass
         warnings.warn(
-            f"CUDA CladonESM35 encoder unavailable for device={device!r}; falling back to native CPU C++20 CladonESM35.",
+            f"CUDA CladonESM35 unavailable for device={device!r} ({reason}); falling back to native CPU C++20 CladonESM35.",
             UserWarning,
             stacklevel=2,
         )

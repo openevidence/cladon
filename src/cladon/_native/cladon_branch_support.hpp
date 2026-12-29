@@ -136,7 +136,8 @@ static inline void add_counts_base(const float* x, size_t stride, const float* c
 // Binomial(n, w / remaining weight) count, and the last takes the remainder.
 // Every resampled alignment therefore has exactly the original length.
 struct Resampling {
-    static constexpr int WINDOW = 32768, WIDTH = (DRAWS + 31) / 32 * 32;
+    static constexpr int WINDOW = 32768;
+    static constexpr size_t GROUP = size_t(1) << 22, WIDTH = (DRAWS + 31) / 32 * 32;
     const vector<int>& weight;
     const int patterns, window, sites;
     const vector<uint64_t> alpha;
@@ -327,14 +328,32 @@ template<int D> struct Ascent {
     }
 };
 
+// Site rows and bootstrap rows need not coexist in equal numbers. The site
+// table can occupy what would otherwise be a full tree of draw masks on
+// every worker. Draws still stream in cache panels, and each row still runs
+// through every pattern in order. Sizes affect memory and traversal only.
+template<int S> inline size_t site_tile(const TreeEngine<S>& engine, size_t released) {
+#ifdef CLADON_CUDA
+    (void)engine; (void)released;
+    return Resampling::GROUP; // keep the existing device slab
+#else
+    const size_t masks = (size_t)engine.g.E * sizeof(std::bitset<DRAWS>) * workers();
+    // A site pass still has to carry directed messages. Only credit the
+    // bytes of the old parsimony workspace that can coexist with these.
+    const size_t live = engine.input.size() * TreeEngine<S>::MSG * std::max(workers(), RATES);
+    const size_t old = released / sizeof(float);
+    return std::max(Resampling::GROUP + masks / sizeof(float), old - std::min(old, live));
+#endif
+}
+
 // One panel of the support integral. Every subtree sees the same site
 // multiplicities, so ties and losses on overlapping paths stay coupled.
 template<int S> void support_panel(TreeEngine<S>& engine, const Tree& t, double ll,
                                    const vector<array<int, 2>>& places, const vector<int>& inner,
-                                   Resampling& resampled, vector<size_t>& left, vector<size_t>& right) {
+                                   Resampling& resampled, vector<size_t>& left, vector<size_t>& right, size_t released = 0) {
     using Votes = std::bitset<DRAWS>;
     using Pass = typename TreeEngine<S>::Pass;
-    constexpr size_t GROUP = size_t(1) << 22, WIDTH = Resampling::WIDTH;          // values held at a time; affects memory only
+    constexpr size_t GROUP = Resampling::GROUP, WIDTH = Resampling::WIDTH;          // values held at a time; affects memory only
     const double tol = std::max(1e-4, resolution(ll));     // log likelihoods closer than this are equal
     const Graph& g = engine.g;
     const size_t P = engine.data.p;
@@ -346,21 +365,80 @@ template<int S> void support_panel(TreeEngine<S>& engine, const Tree& t, double 
 
     // Branches that would have no length: the likelihood falls as soon as they get one.
     vector<uint8_t> bare(g.E, 0);
+    const size_t room = site_tile(engine, released);
     for (size_t from = 0, size; from < inner.size(); from += size) {
-        size = std::min(inner.size() - from, std::max<size_t>(1, GROUP / (P + WIDTH)));
+        size = std::min(inner.size() - from, std::max<size_t>(1, room / std::max<size_t>(1, P)));
         const vector<int> edges(inner.begin() + from, inner.begin() + from + size);
         x.size(size * P);
         engine.slopes_at_zero(edges, x.get());
+        for (size_t start = 0; start < size; start += GROUP / WIDTH) {
+            const int rows = (int)std::min(size - start, GROUP / WIDTH);
 #ifdef CLADON_CUDA
-        engine.gpu.run_resample_sum(resampled, x.get(), (int)size, DRAWS, sum);
+            engine.gpu.run_resample_sum(resampled, x.get() + start * P, rows, DRAWS, sum);
 #else
-        resampled.sum(x.get(), (int)size, sum);
+            resampled.sum(x.get() + start * P, rows, sum);
 #endif
-        for (size_t k = 0; k < size; ++k) {
-            double slope = 0.0;
-            for (size_t c = 0; c < P; ++c) slope += (double)engine.data.weight[c] * (double)x.get()[k * P + c];
-            bare[edges[k]] = !(slope > 0.0);
-            for (int b = 0; b < DRAWS; ++b) lost[edges[k]][b] = !(sum.get()[k * WIDTH + b] > 0.0f);
+            for (size_t k = start; k < start + rows; ++k) {
+                double slope = 0.0;
+                for (size_t c = 0; c < P; ++c) slope += (double)engine.data.weight[c] * (double)x.get()[k * P + c];
+                bare[edges[k]] = !(slope > 0.0);
+                for (int b = 0; b < DRAWS; ++b) lost[edges[k]][b] = !(sum.get()[(k - start) * WIDTH + b] > 0.0f);
+            }
+        }
+    }
+
+    // Fitting a neighbor needs one five-parameter state and a sum, not
+    // a site row or a row of bootstrap draws. Fit all live neighbors in
+    // one frontier per Newton step, sharing a single traversal of the
+    // observed tree. Each edge has two rivals, so even the first frontier
+    // has fewer candidates than edges. Only the output uses site tiles.
+    engine.clear();
+    for (int e : inner) if (!bare[e]) {
+        const auto a = g.child[2 * e], b = g.child[2 * e + 1];
+        for (int j = 0; j < 2; ++j)
+            engine.swap.push_back({e, j, {(float)len(a[0]), (float)len(a[1]), (float)len(b[0]), (float)len(b[1]), (float)min_t}});
+    }
+    const size_t rivals = engine.swap.size();
+    {
+        Array<Ascent<5>> fit(rivals);
+        Pass pending;
+        pending.swap.resize(rivals);
+        std::iota(pending.swap.begin(), pending.swap.end(), 0);
+        for (size_t i = 0; i < rivals; ++i) {
+            const auto& c = engine.swap[i];
+            fit[i].init({c.t[0], c.t[1], c.t[2], c.t[3], min_t}, min_t);
+        }
+        while (!pending.swap.empty()) {
+            for (int i : pending.swap) std::copy_n(fit[i].next.begin(), 5, engine.swap[i].t);
+            engine.run(pending, false);
+            size_t keep = 0;
+            for (size_t k = 0; k < pending.swap.size(); ++k) {
+                const int i = pending.swap[k];
+                if (fit[i].update(pending.s[k], tol, min_t)) pending.swap[keep++] = i;
+            }
+            pending.swap.resize(keep);
+        }
+        for (size_t i = 0; i < rivals; ++i) std::copy_n(fit[i].best.begin(), 5, engine.swap[i].t);
+    }
+    for (size_t from = 0, size; from < rivals; from += size) {
+        size = std::min(rivals - from, std::max<size_t>(1, room / std::max<size_t>(1, P)));
+        Pass batch;
+        batch.swap.resize(size);
+        std::iota(batch.swap.begin(), batch.swap.end(), (int)from);
+        x.size(size * P);
+        engine.sites(batch, x.get());
+        for (size_t start = 0; start < size; start += GROUP / WIDTH) {
+            const int rows = (int)std::min(size - start, GROUP / WIDTH);
+#ifdef CLADON_CUDA
+            engine.gpu.run_resample_sum(resampled, x.get() + start * P, rows, DRAWS, sum);
+#else
+            resampled.sum(x.get() + start * P, rows, sum);
+#endif
+            for (int i = 0; i < rows; ++i) {
+                const int e = engine.swap[from + start + i].e;
+                const float* row = sum.get() + (size_t)i * WIDTH;
+                for (int b = 0; b < DRAWS; ++b) if (row[b] >= -(float)tol) lost[e][b] = true;
+            }
         }
     }
 
@@ -409,45 +487,47 @@ template<int S> void support_panel(TreeEngine<S>& engine, const Tree& t, double 
         }
 
         // Every subtree picks its best place on every resampled alignment; the branches on the way there are lost.
-        for (int from = 0, to; from < n; from = to) {
-            vector<int> first;                             // of every subtree
-            for (to = from; to < n && (to == from || (size_t)(to - from) * (P + WIDTH) < GROUP || engine.move[to].d == engine.move[to - 1].d); ++to)
-                if (to == from || engine.move[to].d != engine.move[to - 1].d) first.push_back(to);
-            const int subtrees = (int)first.size();
-            first.push_back(to);
-            Pass y;
-            for (int k = from; k < to; ++k) y.move.push_back(k);
-            x.size((size_t)(to - from) * P);
-            engine.sites(y, x.get());
+        // A site table and a draw table have different leading dimensions.
+        // Score each site table once, then stream its smaller batches of
+        // draws, never splitting the places of one detached subtree.
+        for (int i = 0, j; i < n; i = j) {
+            for (j = i; j < n && (i == j || (size_t)(j - i) * P < room || engine.move[j].d == engine.move[j - 1].d); ++j) {}
+            Pass batch;
+            for (int k = i; k < j; ++k) batch.move.push_back(k);
+            x.size((size_t)(j - i) * P);
+            engine.sites(batch, x.get());
+            for (int from = i, to; from < j; from = to) {
+                vector<int> first;                             // of every subtree
+                for (to = from; to < j && (to == from || (size_t)(to - from) * WIDTH < GROUP || engine.move[to].d == engine.move[to - 1].d); ++to)
+                    if (to == from || engine.move[to].d != engine.move[to - 1].d) first.push_back(to);
+                const int subtrees = (int)first.size();
+                first.push_back(to);
 #ifdef CLADON_CUDA
-            engine.gpu.run_resample_sum(resampled, x.get(), to - from, DRAWS, sum);
+                engine.gpu.run_resample_sum(resampled, x.get() + (size_t)(from - i) * P, to - from, DRAWS, sum);
 #else
-            resampled.sum(x.get(), to - from, sum);
+                resampled.sum(x.get() + (size_t)(from - i) * P, to - from, sum);
 #endif
+                // A row of votes belongs to just one placement, not to an entire
+                // tree. Accumulate the rows once, after the independent maxima.
+                vector<Votes> away(to - from);
 #ifdef _OPENMP
-            #pragma omp parallel
-#endif
-            {
-                vector<Votes> own(g.E);
-#ifdef _OPENMP
-                #pragma omp for schedule(dynamic, 16) nowait
+                #pragma omp parallel for schedule(dynamic, 16)
 #endif
                 for (int s = 0; s < subtrees; ++s) {
-                    array<float, DRAWS> top{};             // staying at home scores 0
+                    array<float, DRAWS> top{};
                     auto at = [&](int k) { return sum.get() + (size_t)(k - from) * WIDTH; };
                     for (int k = first[s]; k < first[s + 1]; ++k) for (int b = 0; b < DRAWS; ++b) top[b] = std::max(top[b], at(k)[b]);
                     for (int k = first[s]; k < first[s + 1]; ++k) {
-                        Votes away;
-                        for (int b = 0; b < DRAWS; ++b) away[b] = at(k)[b] >= top[b] - (float)tol;      // a tie is no support
-                        if (away.none()) continue;
-                        const auto& c = engine.move[k];
-                        for (int i = 1; i <= c.len; ++i) own[engine.steps[c.path + i][0] / 2] |= away;
+                        Votes& vote = away[k - from];
+                        for (int b = 0; b < DRAWS; ++b) vote[b] = at(k)[b] >= top[b] - (float)tol;
                     }
                 }
-#ifdef _OPENMP
-                #pragma omp critical
-#endif
-                for (int e = 0; e < g.E; ++e) lost[e] |= own[e];
+                for (int k = from; k < to; ++k) {
+                    const Votes& vote = away[k - from];
+                    if (vote.none()) continue;
+                    const auto& c = engine.move[k];
+                    for (int z = 1; z <= c.len; ++z) lost[engine.steps[c.path + z][0] / 2] |= vote;
+                }
             }
         }
     }
@@ -465,7 +545,7 @@ template<int S> void support_panel(TreeEngine<S>& engine, const Tree& t, double 
 // the integration error at full resolution; refine the common rule until
 // the RMS over internal edges reaches the precision used to screen rivals.
 // This is a numerical convergence diagnostic, not a confidence interval.
-template<int S> void branch_supports(TreeEngine<S>& engine, Tree& t, double ll, const vector<array<int, 2>>& places) {
+template<int S> void branch_supports(TreeEngine<S>& engine, Tree& t, double ll, const vector<array<int, 2>>& places, size_t released = 0) {
     const Graph& g = engine.g;
     vector<int> inner;
     for (int e = 0; e < g.E; ++e) if (g.src[2 * e] >= g.n && g.src[2 * e + 1] >= g.n) inner.push_back(e);
@@ -480,7 +560,7 @@ template<int S> void branch_supports(TreeEngine<S>& engine, Tree& t, double ll, 
 #ifdef CLADON_CUDA
             engine.gpu.cached_resamp_ptr = nullptr;
 #endif
-            support_panel(engine, t, ll, places, inner, resampled, left, right);
+            support_panel(engine, t, ll, places, inner, resampled, left, right, released);
         }
         double discrepancy = 0.0;
         const double total = (double)panels * DRAWS;

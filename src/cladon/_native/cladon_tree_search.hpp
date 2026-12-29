@@ -46,11 +46,11 @@ struct Rearrangement {
 
 // Takes moves in the given order while their six local vertices are free and the target lies outside the moved subtree in the tree
 // as edited so far.
-template<class Move, class Apply>
-vector<int> compatible(const Graph& g, const Tree& t, const vector<Move>& moves, Apply&& apply) {
+template<class Move>
+vector<int> compatible(const Graph& g, const Tree& t, const vector<Move>& moves) {
     vector<uint8_t> busy(g.V_cnt, 0), seen(g.V_cnt, 0);
     vector<int> take, stack, mark;
-    Tree u = t;
+    vector<int> adj(t.adj_node);
     for (int i = 0; i < (int)moves.size(); ++i) {
         const int d = moves[i].d, z = moves[i].z;
         const auto [a, b] = g.child[d ^ 1];
@@ -64,14 +64,29 @@ vector<int> compatible(const Graph& g, const Tree& t, const vector<Move>& moves,
             const int x = stack.back(); stack.pop_back();
             inside = x == six[4] || x == six[5];
             for (int k = 0; k < 3; ++k) {
-                const int y = u.adj_node[3 * x + k];
+                const int y = adj[3 * x + k];
                 if (y >= 0 && !seen[y]) { seen[y] = 1; mark.push_back(y); stack.push_back(y); }
             }
         }
         for (int x : mark) seen[x] = 0;
         if (inside) continue;
-        apply(moves[i], u);
-        u.rebuild_adj();
+        // Only reachability after previous moves matters. No endpoint of
+        // these edges has been edited before, so each original half-edge
+        // slot is still available even when the target touches a or b.
+        auto point = [&](int x, int edge, int neighbour) {
+            for (int k = 0; k < 3; ++k) if (t.adj_edge[3 * x + k] == edge / 2) {
+                adj[3 * x + k] = neighbour;
+                return;
+            }
+            throw std::logic_error("regraft edge missing from adjacency");
+        };
+        const int v = g.src[d ^ 1];
+        point(g.src[a], a, g.src[b]);
+        point(g.src[b], b, g.src[a]);
+        point(v, a, g.src[z]);
+        point(v, b, g.src[z ^ 1]);
+        point(g.src[z], z, v);
+        point(g.src[z ^ 1], z, v);
         for (int x : six) busy[x] = 1;
         take.push_back(i);
     }
@@ -89,8 +104,10 @@ template<int S> struct TreeSearch {
     using Word = typename Fitch<S>::Word;
     using Pass = typename TreeEngine<S>::Pass;
     const Data<S>& data;
-    Fitch<S> fitch;
     TreeEngine<S> engine;
+    // The parsimony scan produces candidate indices, never borrowed
+    // message rows. Fitting can reuse that storage after the scan.
+    Fitch<S> fitch;
     vector<uint8_t> warm;          // vertices next to a change or a waiting move
     int interchanges = 0, regrafts = 0;
 
@@ -112,7 +129,7 @@ template<int S> struct TreeSearch {
         vector<array<Fit<5>, 2>> swaps;                // the interchanges around every edge
     } known;
 
-    explicit TreeSearch(const Data<S>& d) : data(d), fitch(d), engine(d), warm(2 * d.n - 2, 1) {
+    explicit TreeSearch(const Data<S>& d) : data(d), engine(d), fitch(d, &engine.scratch), warm(2 * d.n - 2, 1) {
         const int E = 2 * d.n - 3;
         known.first.assign(2 * E + 1, 0);
         known.gap.resize(2 * E);
@@ -145,39 +162,27 @@ template<int S> struct TreeSearch {
         std::iota(order.begin(), order.end(), 0);
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return observed[a] > observed[b]; });
 
-        AlignedArray<Word> set((size_t)2 * E * width), mid((size_t)E * width), fresh(width);
+        // Each interior vertex owns three rows; the opposite sides of
+        // pendant edges already live in the observations.
+        AlignedArray<Word> set((size_t)3 * (n - 2) * width), fresh(width);
+        vector<Word*> direction(2 * E);
+        Word* next = set.get();
+        auto take = [&]() { Word* p = next; next += width; return p; };
         vector<array<int, 3>> leaving(2 * n - 2, {-1, -1, -1});
-        auto at = [&](int d) { return set.get() + (size_t)d * width; };
+        auto at = [&](int d) { return direction[d]; };
         auto join = [&](int out, int x, int y) { Fitch<S>::merge(at(out), at(x), at(y), width); };
-        auto combine = [&](int e) { Fitch<S>::merge(mid.get() + (size_t)e * width, at(2 * e), at(2 * e + 1), width); };
         for (int k = 0; k < 3; ++k) {
             src[2 * k] = order[k]; src[2 * k + 1] = n;
             leaving[order[k]][0] = 2 * k; leaving[n][k] = 2 * k + 1;
-            std::memcpy(at(2 * k), leaf(order[k]), bytes);
+            direction[2 * k] = leaf(order[k]); direction[2 * k + 1] = take();
         }
-        for (int k = 0; k < 3; ++k) { join(2 * k + 1, 2 * ((k + 1) % 3), 2 * ((k + 2) % 3)); combine(k); }
+        for (int k = 0; k < 3; ++k) { join(2 * k + 1, 2 * ((k + 1) % 3), 2 * ((k + 2) % 3)); }
 
+        typename Kernels::Growth index(n, width, direction);
         vector<int> todo;
         for (int i = 3; i < n; ++i) {
             const int x = order[i], count = 2 * i - 3, c = n + i - 2;
-            typename Kernels::Place best{std::numeric_limits<int>::max(), 0};
-#ifdef _OPENMP
-            #pragma omp parallel if ((size_t)count * width * S > 32768)
-#endif
-            {
-                typename Kernels::Place own{std::numeric_limits<int>::max(), 0};
-#ifdef _OPENMP
-                #pragma omp for schedule(static) nowait
-#endif
-                for (int part = 0; part < count; part += 256) {
-                    const auto p = Kernels::cheapest(mid.get(), leaf(x), part, std::min(count, part + 256), width);
-                    if (p.cost < own.cost) own = p;
-                }
-#ifdef _OPENMP
-                #pragma omp critical
-#endif
-                if (own.cost < best.cost || (own.cost == best.cost && own.edge < best.edge)) best = own;
-            }
+            const auto best = index.nearest(leaf(x), count);
             // edge e = (u, v) becomes (u, c); f = (c, v); h = (c, x)
             const int e = best.edge, f = count, h = count + 1, v = src[2 * e + 1];
             src[2 * e + 1] = src[2 * f] = src[2 * h] = c;
@@ -185,12 +190,13 @@ template<int S> struct TreeSearch {
             for (int& d : leaving[v]) if (d == 2 * e + 1) d = 2 * f + 1;
             leaving[c] = {2 * e + 1, 2 * f, 2 * h};
             leaving[x][0] = 2 * h + 1;
-            std::memcpy(at(2 * f + 1), at(2 * e + 1), bytes);
-            std::memcpy(at(2 * h + 1), leaf(x), bytes);
+            direction[2 * f + 1] = direction[2 * e + 1];
+            direction[2 * h + 1] = leaf(x);
+            direction[2 * e + 1] = take(); direction[2 * f] = take(); direction[2 * h] = take();
             join(2 * e + 1, 2 * f + 1, 2 * h + 1);
             join(2 * f, 2 * e, 2 * h + 1);
             join(2 * h, 2 * e, 2 * f + 1);
-            combine(e); combine(f); combine(h);
+            index.split(e, f, h);
             todo.assign({2 * e + 1, 2 * f});
             while (!todo.empty()) {
                 const int d = todo.back(); todo.pop_back();
@@ -202,7 +208,7 @@ template<int S> struct TreeSearch {
                     Fitch<S>::merge(fresh.get(), at(d), at(out[1 - j] ^ 1), width);
                     if (std::memcmp(fresh.get(), at(out[j]), bytes) == 0) continue;
                     std::memcpy(at(out[j]), fresh.get(), bytes);
-                    combine(out[j] / 2);
+                    index.touch(out[j] / 2);
                     todo.push_back(out[j]);
                 }
             }
@@ -246,7 +252,7 @@ template<int S> struct TreeSearch {
             std::sort(best.begin(), best.end(), [](const Best& a, const Best& b) { return a.gain != b.gain ? a.gain > b.gain : a.d < b.d; });
             heat(g, best);
             auto apply = [&](const Best& q, Tree& u) { g.regraft(t, u, q.d, q.z); };
-            const auto take = compatible(g, t, best, apply);
+            const auto take = compatible(g, t, best);
             bool shorter = false;
             for (int n = (int)take.size(); n > 0 && !shorter; n /= 2) {
                 Tree u = t;
@@ -390,52 +396,69 @@ template<int S> struct TreeSearch {
         const vector<int> first = std::move(known.first);
         const Array<Offer> before = std::move(known.offers);
         vector<Array<Offer>> own(workers());
+        vector<uint8_t> eligible;
+        if (scope != Scope::ALL) {
+            eligible.resize(2 * g.E);
+            for (int z = 0; z < 2 * g.E; ++z) eligible[z] = near(g, z);
+        }
         vector<array<int, 3>> where(2 * g.E);                                // whose list, from, how many
+        // A changed subtree needs all targets. The others need only changed
+        // targets. Their outputs are disjoint, so reuse the region-union rows
+        // between the two passes and keep each list in its original order.
+        auto gather = [&](bool all) {
 #ifdef _OPENMP
-        #pragma omp parallel
+            #pragma omp parallel
 #endif
-        {
-            typename Kernels::Arena mem;
-            Array<Offer> best;
-            auto& mine = own[worker()];
+            {
+                typename Kernels::Arena mem;
+                mem.wanted = all ? nullptr : eligible.data();
+                mem.touched = touched.data();
+                Array<Offer> best;
+                auto& mine = own[worker()];
 #ifdef _OPENMP
-            #pragma omp for schedule(dynamic, 1)
+                #pragma omp for schedule(dynamic, 1)
 #endif
-            for (int d = 0; d < 2 * g.E; ++d) {
-                const bool all = scope == Scope::ALL || near(g, d);
-                const auto from = before.begin() + first[d], to = before.begin() + first[d + 1];
-                best.clear();
-                if (near(g, d)) known.gap[d] = {};
-                else if (!all) std::copy_if(from, to, std::back_inserter(best), [&](const Offer& x) { return !near(g, x.z); });
-                if (movable(g, d)) {
-                    const Forecast f = forecast(t, m, d);
-                    auto skip = [&](int y, auto&& bound) {
-                        if (!all && !touched[y]) return true;
-                        const auto b = bound();
-                        return f.hopeless(b) || f.ceiling(b, f.most, data.m).below(best);
-                    };
-                    Kernels::scan(fitch, d, mem, skip, [&](const typename Kernels::Hit& h) {
-                        if (!all && !near(g, h.z)) return;
-                        Offer x{h.z, {}, 0.0f, {}};
-                        int saved = 0;
-                        for (int r = 0; r < RATES; ++r) x.saved[r] = saved += h.gain[r];
-                        const double sum = f.gain(h.gain);
-                        x.hope = (float)(sum + f.most * std::sqrt(std::max(0.0, f.square(h.diff) - sum * sum / data.m)));
-                        bool keep = x.hope > 0.0f || *std::max_element(x.saved.begin(), x.saved.end()) > 0;      // staying where it is scores 0
-                        for (size_t i = 0; keep && i < best.size();) {
-                            bool better = x.hope > best[i].hope, worse = x.hope < best[i].hope;
-                            for (int j = 0; j < RATES; ++j) { better |= x.saved[j] > best[i].saved[j]; worse |= x.saved[j] < best[i].saved[j]; }
-                            if (!better && (worse || best[i].z < h.z)) keep = false;
-                            else if (worse) ++i;
-                            else { best[i] = best.back(); best.pop_back(); }
-                        }
-                        if (keep) best.push_back(x);
-                    });
-                    if (all && !near(g, d)) for (Offer& y : best) for (auto x = from; x != to; ++x) if (x->z == y.z) y.fit = x->fit;
+                for (int d = 0; d < 2 * g.E; ++d) {
+                    if ((scope == Scope::ALL || eligible[d]) != all) continue;
+                    const auto from = before.begin() + first[d], to = before.begin() + first[d + 1];
+                    best.clear();
+                    if (near(g, d)) known.gap[d] = {};
+                    else if (!all) std::copy_if(from, to, std::back_inserter(best), [&](const Offer& x) { return !near(g, x.z); });
+                    if (movable(g, d)) {
+                        const Forecast f = forecast(t, m, d);
+                        auto skip = [&](int y, auto&& bound) {
+                            if (!all && !touched[y]) return true;
+                            const auto b = bound();
+                            return f.hopeless(b) || f.ceiling(b, f.most, data.m).below(best);
+                        };
+                        Kernels::scan(fitch, d, mem, skip, [&](const typename Kernels::Hit& h) {
+                            if (!all && !near(g, h.z)) return;
+                            Offer x{h.z, {}, 0.0f, {}};
+                            int saved = 0;
+                            for (int r = 0; r < RATES; ++r) x.saved[r] = saved += h.gain[r];
+                            const double sum = f.gain(h.gain);
+                            x.hope = (float)(sum + f.most * std::sqrt(std::max(0.0, f.square(h.diff) - sum * sum / data.m)));
+                            bool keep = x.hope > 0.0f || *std::max_element(x.saved.begin(), x.saved.end()) > 0;      // staying where it is scores 0
+                            for (size_t i = 0; keep && i < best.size();) {
+                                bool better = x.hope > best[i].hope, worse = x.hope < best[i].hope;
+                                for (int j = 0; j < RATES; ++j) { better |= x.saved[j] > best[i].saved[j]; worse |= x.saved[j] < best[i].saved[j]; }
+                                if (!better && (worse || best[i].z < h.z)) keep = false;
+                                else if (worse) ++i;
+                                else { best[i] = best.back(); best.pop_back(); }
+                            }
+                            if (keep) best.push_back(x);
+                        });
+                        if (all && !near(g, d)) for (Offer& y : best) for (auto x = from; x != to; ++x) if (x->z == y.z) y.fit = x->fit;
+                    }
+                    where[d] = {worker(), (int)mine.size(), (int)best.size()};
+                    mine.insert(mine.end(), best.begin(), best.end());
                 }
-                where[d] = {worker(), (int)mine.size(), (int)best.size()};
-                mine.insert(mine.end(), best.begin(), best.end());
             }
+        };
+        gather(true);
+        if (scope != Scope::ALL) {
+            fitch.select_edges(eligible.data());
+            gather(false);
         }
         known.first.assign(2 * g.E + 1, 0);
         for (int d = 0; d < 2 * g.E; ++d) known.first[d + 1] = known.first[d] + where[d][2];
@@ -699,7 +722,7 @@ template<int S> struct TreeSearch {
         const Graph g = engine.g;
         heat(g, ready);
         auto apply = [&](const Rearrangement& q, Tree& u) { q.apply(g, t, u, min_branch_len(data.m)); };
-        const auto take = compatible(g, t, ready, apply);
+        const auto take = compatible(g, t, ready);
         for (int n = (int)take.size(); n > 0; n /= 2) {
             Tree u = t;
             Model<S> w = m;
@@ -811,7 +834,7 @@ template<int S> struct TreeSearch {
             if (better.empty()) return;
             sort_by_gain(better);
             auto apply = [&](const Rearrangement& q, Tree& v) { q.apply(g, t, v, min_branch_len(data.m)); };
-            for (int i : compatible(g, t, better, apply)) { apply(better[i], u); mark(g, better[i]); }
+            for (int i : compatible(g, t, better)) { apply(better[i], u); mark(g, better[i]); }
             u.rebuild_adj();
         }
     }
@@ -888,7 +911,8 @@ template<int S> struct TreeSearch {
     // acceptance and fusion are still fits on the observed alignment.
     vector<Rearrangement> opportunities(double tol) {
         const int P = data.p, swaps = (int)engine.swap.size(), K = swaps + (int)engine.move.size();
-        const int group = (int)std::min<size_t>(2 * engine.g.E, std::max<size_t>(1, (size_t(1) << 22) / P));      // memory only
+        const size_t room = site_tile(engine, fitch.release());
+        const int group = (int)std::min<size_t>({(size_t)K, 2 * (size_t)engine.g.E, std::max<size_t>(1, room / std::max(1, P))});      // memory only
         AlignedArray<float> x((size_t)group * P);
         vector<double> score(K);
         for (int from = 0; from < K; from += group) {
@@ -939,7 +963,7 @@ template<int S> struct TreeSearch {
         while (!winner.empty()) {
             Tree u = base;
             vector<Rearrangement> taken;
-            for (int i : compatible(g, base, winner, apply)) {
+            for (int i : compatible(g, base, winner)) {
                 apply(winner[i], u);
                 taken.push_back(winner[i]);
                 winner[i].gain = 0.0;
@@ -1025,8 +1049,8 @@ InferredTree infer_ml_tree(int N, int M, const uint8_t* aln, int candidates, con
     search.engine.posterior();
     search.known = {};
     const auto places = search.near_places(out.tree, model);
-    search.fitch.release();
-    branch_supports(search.engine, out.tree, out.ll, places);
+    const size_t space = search.fitch.release();
+    branch_supports(search.engine, out.tree, out.ll, places, space);
     return out;
 }
 

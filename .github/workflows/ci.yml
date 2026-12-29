@@ -8,6 +8,10 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -17,4 +21,20 @@ jobs:
       - run: python -W error -m build
       - run: twine check --strict dist/*
       - run: pip install dist/*.whl
-      - run: OMP_NUM_THREADS=2 pytest -n 2 -v tests/
+      - name: Run pytest shard ${{ matrix.shard }}/4
+        env:
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          SHARD: ${{ matrix.shard }}
+        run: |
+          python - <<'PY'
+          import glob, os, subprocess, sys
+          shard = int(os.environ["SHARD"])
+          files = sorted(glob.glob("tests/test_*.py"))
+          # Round-robin sharding balances slow invariant suites across all 4 runners
+          mine = [f for i, f in enumerate(files) if i % 4 == shard]
+          print(f"Shard {shard}/4 ({len(mine)}/{len(files)} files):", mine, flush=True)
+          cmd = [sys.executable, "-m", "pytest", "-n", "auto", "-v", *mine]
+          raise SystemExit(subprocess.call(cmd))
+          PY

@@ -699,7 +699,8 @@ int cladon_run_unified_msa(
         solver.w_pssm = w_pssm;
         solver.n_cons_rounds = n_consistency_rounds;
         solver.n_ref_rounds = n_refine_rounds;
-        solver.do_em_gaps = do_em_gaps;
+        solver.do_em_gaps = (do_em_gaps & 1);
+    solver.is_rna = (((do_em_gaps & 2) != 0) && A_dim == 4);
     solver.use_gpu_msa = (use_gpu_msa != 0);
         if (N > 0) {
             solver.init_models(
@@ -1245,6 +1246,14 @@ int cladon_esm35_isa_level() {
     } catch (...) {
         return 0;
     }
+}
+
+int cladon_cuda_driver_diag(int* out_status, int* out_sm_major, int* out_sm_minor) {
+    const auto& api = cladon::cuda_drv::get_api(8);
+    if (out_status) *out_status = api.diag_code;
+    if (out_sm_major) *out_sm_major = api.sm_major;
+    if (out_sm_minor) *out_sm_minor = api.sm_minor;
+    return api.ok ? 1 : 0;
 }
 
 int cladon_esm35_cuda_available(const char* fatbin_path) {

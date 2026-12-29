@@ -51,6 +51,8 @@ static constexpr int CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76;
 
 struct Api {
     bool ok = false;
+    // diag_code: 0=no_driver, 1=ok, 2=no_device, 3=init_or_ctx_fail, 4=sm_too_old
+    int diag_code = 0;
     int sm_major = 0, sm_minor = 0;
     void* handle = nullptr;
     CUdevice dev = 0;
@@ -138,16 +140,27 @@ inline const Api& get_api(int min_sm_major = 8) {
         sym(api.cuModuleUnload, "cuModuleUnload");
         sym(api.cuGetErrorString, "cuGetErrorString");
 
-        if (api.cuInit(0) != CUDA_SUCCESS) { fail_close(); return; }
+        if (api.cuInit(0) != CUDA_SUCCESS) { fail_close(); api.diag_code = 3; return; }
         int cnt = 0;
-        if (api.cuDeviceGetCount(&cnt) != CUDA_SUCCESS || cnt <= 0) { fail_close(); return; }
-        if (api.cuDeviceGet(&api.dev, 0) != CUDA_SUCCESS) { fail_close(); return; }
-        if (api.cuDeviceGetAttribute(&api.sm_major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, api.dev) != CUDA_SUCCESS) { fail_close(); return; }
-        api.cuDeviceGetAttribute(&api.sm_minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, api.dev);
-        if (api.cuDevicePrimaryCtxRetain(&api.ctx, api.dev) != CUDA_SUCCESS || !api.ctx) { fail_close(); return; }
-        if (api.cuCtxSetCurrent(api.ctx) != CUDA_SUCCESS) { fail_close(); return; }
+        if (api.cuDeviceGetCount(&cnt) != CUDA_SUCCESS || cnt <= 0) { fail_close(); api.diag_code = 2; return; }
+        if (api.cuDeviceGet(&api.dev, 0) != CUDA_SUCCESS) { fail_close(); api.diag_code = 2; return; }
+        int sm_maj = 0, sm_min = 0;
+        if (api.cuDeviceGetAttribute(&sm_maj, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, api.dev) != CUDA_SUCCESS) { fail_close(); api.diag_code = 3; return; }
+        api.cuDeviceGetAttribute(&sm_min, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, api.dev);
+        if (sm_maj < 8) {
+            fail_close();
+            api.sm_major = sm_maj;
+            api.sm_minor = sm_min;
+            api.diag_code = 4;
+            return;
+        }
+        api.sm_major = sm_maj;
+        api.sm_minor = sm_min;
+        if (api.cuDevicePrimaryCtxRetain(&api.ctx, api.dev) != CUDA_SUCCESS || !api.ctx) { fail_close(); api.diag_code = 3; return; }
+        if (api.cuCtxSetCurrent(api.ctx) != CUDA_SUCCESS) { fail_close(); api.diag_code = 3; return; }
         api.handle = h;
         api.ok = true;
+        api.diag_code = 1;
 #endif
     });
     (void)min_sm_major;

@@ -43,9 +43,10 @@ template<class T> struct Buffer {
     T* reserve(size_t n) {
         if (n > capacity) {
             if (n > std::numeric_limits<size_t>::max() / sizeof(T)) throw Unavailable("device allocation size overflow");
-            T* fresh = static_cast<T*>(allocate(n * sizeof(T)));
-            release(data);
-            data = fresh;
+            // Growing a buffer has never preserved its previous contents.
+            // Return the obsolete allocation before reserving its replacement.
+            clear();
+            data = static_cast<T*>(allocate(n * sizeof(T)));
             capacity = n;
         }
         return data;
@@ -285,6 +286,36 @@ template<int S> struct Device {
         };
     }
 
+    // CUDA admits at most 2^16 - 1 blocks in y. Split independent rows, never
+    // sites, rates or reduction trees. Both CUDA host interfaces use this path.
+    template<class Launch>
+    static void grid_rows(int rows, Launch launch) {
+        constexpr int limit = std::numeric_limits<std::uint16_t>::max();
+        for (int first = 0; first < rows;) {
+            const int count = std::min(limit, rows - first);
+            launch((size_t)first, count);
+            first += count;
+        }
+    }
+
+    // Nodes and candidate groups hold absolute indices, so only the list of
+    // work items advances. Every level finishes before its dependents begin.
+    void sweep(const LaunchCtx<S>& ctx, int r, bool ignore_mask) const {
+        for (size_t lv = 0; lv + 1 < level_off.size(); ++lv) {
+            grid_rows(level_off[lv + 1] - level_off[lv], [&](size_t first, int count) {
+                launch_sweep_level<S>(ctx, r, d_level_nodes.data + level_off[lv] + first, count, ignore_mask);
+            });
+        }
+    }
+
+    template<bool FIRST, bool SLOPES>
+    static void interchanges(const LaunchCtx<S>& ctx, int r, const CuGroup* groups, int n_groups,
+                             const CuSwap* swaps, float* out) {
+        grid_rows(n_groups, [&](size_t first, int count) {
+            launch_interchanges<S, FIRST, SLOPES>(ctx, r, groups + first, count, swaps, out);
+        });
+    }
+
     template<class Engine>
     void ensure_swept(const Engine& q, int b0, int cur_span, unsigned window_mask, int root_down = -1) {
         const size_t cur_pitch = (size_t)cur_span * W;
@@ -301,10 +332,7 @@ template<int S> struct Device {
             for (int r = 0; r < RATES; ++r) {
                 if (!((window_mask >> r) & 1u) || ((swept_mask >> r) & 1u)) continue;
                 const auto ctx = make_ctx(q, b0, cur_span, r, root_down);
-                for (size_t lv = 0; lv + 1 < level_off.size(); ++lv) {
-                    const int cnt = level_off[lv + 1] - level_off[lv];
-                    if (cnt > 0) launch_sweep_level<S>(ctx, r, d_level_nodes.data + level_off[lv], cnt, /*ignore_mask=*/true);
-                }
+                sweep(ctx, r, true);
                 swept_mask |= (1u << r);
             }
             cache_all_rates = true;
@@ -470,16 +498,11 @@ template<int S> struct Device {
                 for (int r = 0; r < RATES; ++r) {
                     if (!((window_mask >> r) & 1u)) continue;
                     const auto ctx = make_ctx(q, b0, cur_span, cache_all_rates ? r : 0);
-                    if (!cache_all_rates) {
-                        for (size_t lv = 0; lv + 1 < level_off.size(); ++lv) {
-                            const int cnt = level_off[lv + 1] - level_off[lv];
-                            if (cnt > 0) launch_sweep_level<S>(ctx, r, d_level_nodes.data + level_off[lv], cnt);
-                        }
-                    }
+                    if (!cache_all_rates) sweep(ctx, r, false);
                     if (!bm[0].empty()) launch_regrafts<S, true, true>(ctx, r, dbmg[0].data, (int)bmg[0].size(), dbm[0].data, dbwbr[0].data, dbwside[0].data, d_ref_f.data, d_ref_e.data, b_depth, d_site.data, d_gap_site.data);
                     if (!bm[1].empty()) launch_regrafts<S, false, true>(ctx, r, dbmg[1].data, (int)bmg[1].size(), dbm[1].data, dbwbr[1].data, dbwside[1].data, d_ref_f.data, d_ref_e.data, b_depth, d_site.data, d_gap_site.data);
-                    if (!bs[0].empty()) launch_interchanges<S, true, true>(ctx, r, dbsg[0].data, (int)bsg[0].size(), dbs[0].data, d_site.data + m_floats);
-                    if (!bs[1].empty()) launch_interchanges<S, false, true>(ctx, r, dbsg[1].data, (int)bsg[1].size(), dbs[1].data, d_site.data + m_floats);
+                    if (!bs[0].empty()) interchanges<true, true>(ctx, r, dbsg[0].data, (int)bsg[0].size(), dbs[0].data, d_site.data + m_floats);
+                    if (!bs[1].empty()) interchanges<false, true>(ctx, r, dbsg[1].data, (int)bsg[1].size(), dbs[1].data, d_site.data + m_floats);
                 }
                 // Half-warp exact close<3/5/1> + on-GPU FP64 block reduction in exact ascending b = 0..cur_span-1 order!
                 const size_t sm_n = tot_m * (size_t)cur_span * 11;
@@ -598,14 +621,9 @@ template<int S> struct Device {
                 for (int r = 0; r < RATES; ++r) {
                     if (!((window_mask >> r) & 1u)) continue;
                     const auto ctx = make_ctx(q, b0, cur_span, cache_all_rates ? r : 0);
-                    if (!cache_all_rates) {
-                        for (size_t lv = 0; lv + 1 < level_off.size(); ++lv) {
-                            const int cnt = level_off[lv + 1] - level_off[lv];
-                            if (cnt > 0) launch_sweep_level<S>(ctx, r, d_level_nodes.data + level_off[lv], cnt);
-                        }
-                    }
+                    if (!cache_all_rates) sweep(ctx, r, false);
                     if (!bm.empty()) launch_regrafts<S, false, false>(ctx, r, dbmg[0].data, (int)bmg.size(), dbm[0].data, dbwbr[0].data, dbwside[0].data, d_ref_f.data, d_ref_e.data, b_depth, d_site.data, nullptr);
-                    if (!bs.empty()) launch_interchanges<S, false, false>(ctx, r, dbsg[0].data, (int)bsg.size(), dbs[0].data, d_site.data + tot_m * cur_pitch);
+                    if (!bs.empty()) interchanges<false, false>(ctx, r, dbsg[0].data, (int)bsg.size(), dbs[0].data, d_site.data + tot_m * cur_pitch);
                 }
                 if (tot_c) {
                     launch_logs(d_site.data, (int)cur_pitch, (int)tot_c);
@@ -697,12 +715,7 @@ template<int S> struct Device {
             d_shift.reserve((size_t)RATES * cur_pitch);
             for (int r = 0; r < RATES; ++r) {
                 const auto ctx = make_ctx(q, b0, cur_span, cache_all_rates ? r : 0, root_down);
-                if (!cache_all_rates) {
-                    for (size_t lv = 0; lv + 1 < level_off.size(); ++lv) {
-                        const int cnt = level_off[lv + 1] - level_off[lv];
-                        if (cnt > 0) launch_sweep_level<S>(ctx, r, d_level_nodes.data + level_off[lv], cnt, true);
-                    }
-                }
+                if (!cache_all_rates) sweep(ctx, r, true);
                 launch_root_like<S>(ctx, r, h_edges[E - 1], d_like.data + (size_t)r * cur_pitch, d_shift.data + (size_t)r * cur_pitch);
             }
             h_like.resize((size_t)RATES * cur_pitch);
@@ -729,12 +742,7 @@ template<int S> struct Device {
                     if (joint) d_joint_f64.reserve(joint->size());
                     for (int r = 0; r < RATES; ++r) {
                         const auto ctx = make_ctx(q, b0, cur_span, cache_all_rates ? r : 0, root_down);
-                        if (!cache_all_rates) {
-                            for (size_t lv = 0; lv + 1 < level_off.size(); ++lv) {
-                                const int cnt = level_off[lv + 1] - level_off[lv];
-                                if (cnt > 0) launch_sweep_level<S>(ctx, r, d_level_nodes.data + level_off[lv], cnt, true);
-                            }
-                        }
+                        if (!cache_all_rates) sweep(ctx, r, true);
                         launch_down_eval<S>(ctx, r, d_edges.data, E, d_slope.data, joint ? d_joint.data : nullptr);
                         launch_reduce_whole_f64(d_slope.data, cur_span, E, 2, r, chunked_acc ? acc_span : 0, d_slope_f64.data);
                         if (joint) launch_reduce_whole_f64(d_joint.data, cur_span, E, S * S, r, chunked_acc ? acc_span : 0, d_joint_f64.data);
@@ -746,12 +754,7 @@ template<int S> struct Device {
                     if (joint) h_joint.resize((size_t)RATES * cur_span * E * S * S);
                     for (int r = 0; r < RATES; ++r) {
                         const auto ctx = make_ctx(q, b0, cur_span, cache_all_rates ? r : 0, root_down);
-                        if (!cache_all_rates) {
-                            for (size_t lv = 0; lv + 1 < level_off.size(); ++lv) {
-                                const int cnt = level_off[lv + 1] - level_off[lv];
-                                if (cnt > 0) launch_sweep_level<S>(ctx, r, d_level_nodes.data + level_off[lv], cnt, true);
-                            }
-                        }
+                        if (!cache_all_rates) sweep(ctx, r, true);
                         launch_down_eval<S>(ctx, r, d_edges.data, E, d_slope.data, joint ? d_joint.data : nullptr);
                         copy_to_host(h_slope.data() + (size_t)r * cur_span * E * 2, d_slope.data, (size_t)cur_span * E * 2 * sizeof(float));
                         if (joint) copy_to_host(h_joint.data() + (size_t)r * cur_span * E * S * S, d_joint.data, (size_t)cur_span * E * S * S * sizeof(float));
@@ -835,16 +838,17 @@ template<int S> struct Device {
             d_site.zero((size_t)ne * 2 * cur_pitch);
             for (int r = 0; r < RATES; ++r) {
                 const auto ctx = make_ctx(q, b0, cur_span, cache_all_rates ? r : 0);
-                if (!cache_all_rates) {
-                    for (size_t lv = 0; lv + 1 < level_off.size(); ++lv) {
-                        const int cnt = level_off[lv + 1] - level_off[lv];
-                        if (cnt > 0) launch_sweep_level<S>(ctx, r, d_level_nodes.data + level_off[lv], cnt, true);
-                    }
-                }
-                launch_bare<S>(ctx, r, d_bare_ep.data, d_bare_in4.data, ne, d_site.data);
+                if (!cache_all_rates) sweep(ctx, r, true);
+                grid_rows(ne, [&](size_t first, int count) {
+                    launch_bare<S>(ctx, r, d_bare_ep.data + first, d_bare_in4.data + 4 * first,
+                                   count, d_site.data + first * 2 * cur_pitch);
+                });
             }
             d_bare_out.reserve((size_t)ne * cur_pitch);
-            launch_bare_finish(d_site.data, (int)cur_pitch, ne, d_bare_out.data);
+            grid_rows(ne, [&](size_t first, int count) {
+                launch_bare_finish(d_site.data + first * 2 * cur_pitch, (int)cur_pitch,
+                                   count, d_bare_out.data + first * cur_pitch);
+            });
             h_out.resize((size_t)ne * cur_pitch);
             copy_to_host(h_out.data(), d_bare_out.data, h_out.size() * sizeof(float));
             for (int k = 0; k < ne; ++k) {
@@ -876,11 +880,13 @@ template<int S> struct Device {
                 cached_resamp_ptr = (const void*)&resamp;
                 cached_resamp_from = first;
             }
-            launch_resample_sum(
-                d_rx.data, P, first, size, rows,
-                d_rplace.data, d_rrare.data, d_rfreq.data,
-                WIDTH, draws, first > 0, d_ry.data
-            );
+            grid_rows(rows, [&](size_t row, int count) {
+                launch_resample_sum(
+                    d_rx.data + row * P, P, first, size, count,
+                    d_rplace.data, d_rrare.data, d_rfreq.data,
+                    WIDTH, draws, first > 0, d_ry.data + row * WIDTH
+                );
+            });
         }
         copy_to_host(y.get(), d_ry.data, (size_t)rows * WIDTH * sizeof(float));
     }

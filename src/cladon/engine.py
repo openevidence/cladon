@@ -20,6 +20,7 @@ from .io import (
     encode_aligned_matrix_uint8, encode_flat_uint8, encode_struct_3di_flat,
     parse_fasta, write_fasta,
 )
+from ._pbx import is_pbx_source, pbx_profiles_to_dna_records, select_expressed_from_pbx
 from .evo import (
     DATA_DIR, build_reversible_dna_gtr, compute_ml_distance_matrix,
     get_protein_model_candidates, load_ctmc_tables,
@@ -115,6 +116,10 @@ def _load_native_locked():
 
     lib.cladon_esm35_isa_level.argtypes = []
     lib.cladon_esm35_isa_level.restype = ctypes.c_int
+
+    if hasattr(lib, "cladon_cuda_driver_diag"):
+        lib.cladon_cuda_driver_diag.argtypes = [c_i32_p, c_i32_p, c_i32_p]
+        lib.cladon_cuda_driver_diag.restype = ctypes.c_int
 
     lib.cladon_esm35_cuda_available.argtypes = [ctypes.c_char_p]
     lib.cladon_esm35_cuda_available.restype = ctypes.c_int
@@ -685,20 +690,30 @@ class Cladon:
         alphabet: str = "auto",
         run_null_calibration: bool = True,
         struct_3di: Optional[Dict[str, str] | str] = None,
+        pbx_filter: Optional[object] = None,
+        pbx_min_cells: int = 1,
     ) -> MSAResult:
         t0 = time.perf_counter()
         if isinstance(records, (str, os.PathLike)):
             records = parse_fasta(records)
+        if pbx_filter is not None:
+            records = select_expressed_from_pbx(records, pbx_filter, min_cells=int(pbx_min_cells))
+            if len(records) < 2:
+                raise ValueError(
+                    f"pbx_filter matched only {len(records)} expressed sequence(s) (need >= 2 for alignment)"
+                )
 
         if alphabet == "codon":
             return self._align_codon_mode(records, frame=0, run_null_calibration=run_null_calibration, auto_detected=False)
 
         # Automatic Frame-Aware Codon Alignment via Exact Non-Coding ORF Null Test when alphabet == "auto"
+        auto_orf_p: Optional[float] = None
         if alphabet == "auto":
             raw_seqs = [r[1] for r in records]
             det = detect_alphabet(raw_seqs)
             if det in ("dna", "rna"):
                 is_coding, best_frame, orf_p = detect_coding_orf(raw_seqs, alpha=self._NULL_ALPHA)
+                auto_orf_p = float(orf_p)
                 if is_coding:
                     if best_frame >= 3:
                         rc_recs = [(nm, _revcomp_dna(sq)) for nm, sq in records]
@@ -816,7 +831,7 @@ class Cladon:
                 D_emb,
                 self._RHO_3DI, self._W_SEQ, self._W_3DI if is_prot else 0.0,
                 1.0 if is_prot else 0.0, self._W_PSSM if is_prot else 0.0,
-                self._CONSISTENCY_ROUNDS, self._REFINE_ROUNDS, 1, use_gpu_msa,
+                self._CONSISTENCY_ROUNDS, self._REFINE_ROUNDS, 1 | (2 if alphabet == "rna" else 0), use_gpu_msa,
                 _p_i32(out_col), _p_f32(stats6),
             ))
             if M < 0:
@@ -911,6 +926,7 @@ class Cladon:
                 "rejected_rearr_frac": round(float(stats6[5]), 4),
                 "null_mu": round(null_mu, 4) if not math.isnan(null_mu) else None,
                 "null_sigma": round(null_sigma, 4) if not math.isnan(null_sigma) else None,
+                **({"orf_p": float(auto_orf_p)} if auto_orf_p is not None else {}),
             },
         )
 
@@ -959,12 +975,14 @@ class Cladon:
         is_prot = (alphabet == "protein")
         S_dim = 20 if is_prot else 4
 
-        # Build column profile of existing MSA (AA/nt frequencies + optional 3Di mean from up to 64 strided refs)
+        # Build occupancy-aware column profile of existing MSA (canonical SHA-256 ref selection -> 100% row-order invariant!)
         aln_u8 = encode_aligned_matrix_uint8([r[1].upper() for r in ex_recs], alphabet)
         prof_seq = np.zeros((M_ex, S_dim), dtype=np.float32)
         for s in range(S_dim):
             prof_seq[:, s] = (aln_u8 == s).sum(axis=0)
-        rs = np.maximum(prof_seq.sum(axis=1, keepdims=True), 1.0)
+        col_cnt = prof_seq.sum(axis=1)
+        col_occ = np.clip(col_cnt / max(1.0, float(len(ex_recs))), 1e-4, 1.0).astype(np.float32)
+        rs = np.maximum(col_cnt[:, None], 1.0)
         prof_seq /= rs
 
         # Compute log-odds scoring matrix against profile using exact CTMC M_ratio(t=1.0)
@@ -972,11 +990,14 @@ class Cladon:
             pi_s, ev_s, U_s, Uinv_s = self.ctmc["pi_lg"], self.ctmc["ev_lg"], self.ctmc["U_lg"], self.ctmc["Uinv_lg"]
             P1 = (U_s * np.exp(1.0 * ev_s)[None, :]) @ Uinv_s
             M_mat = (P1 / np.maximum(pi_s[None, :], 1e-12)).astype(np.float32)
-            # Profile log-odds [M_ex, 20]
             prof_score = np.log(np.maximum(prof_seq @ M_mat.T, 1e-6))
-            # Optional 3Di profile from strided existing refs
-            step_r = max(1, len(ex_recs) // 32)
-            ref_sub = ex_recs[::step_r]
+            # Canonical SHA-256 sorted reference selection (row-order invariant for any N!)
+            canon_ex = sorted(
+                ex_recs,
+                key=lambda r: hashlib.sha256(r[1].upper().encode("utf-8")).digest(),
+            )
+            step_r = max(1, len(canon_ex) // 32)
+            ref_sub = canon_ex[::step_r]
             ug_ref = [s.replace("-", "").replace(".", "").upper() for _, s in ref_sub]
             off_r, flat_r = encode_flat_uint8(ug_ref, "protein")
             q3_r, _, _, _, _, mmp_r = self._encode_proteins(off_r, flat_r)
@@ -1041,7 +1062,12 @@ class Cladon:
             if is_prot and q3_n is not None and prof_3di_M is not None:
                 S_mat += np.log(np.maximum(q3_n[st:en] @ prof_3di_M.T, 1e-6))
 
-            # Fast affine-gap DP (M, Ix=gap in seq / advance col, Iy=insertion in seq)
+            # Occupancy-aware Profile-HMM affine-gap DP (single log(col_occ) match-entry prior, no double emission scaling!):
+            occ_log_m = np.log(col_occ).astype(np.float32)
+            del_open_c = (gap_open * col_occ).astype(np.float32)
+            del_ext_c  = (gap_ext  * col_occ).astype(np.float32)
+            S_mat = S_mat + occ_log_m[None, :]
+
             NEG = -1e20
             dpM = np.full((L + 1, M_ex + 1), NEG, dtype=np.float32)
             dpX = np.full((L + 1, M_ex + 1), NEG, dtype=np.float32)
@@ -1049,7 +1075,7 @@ class Cladon:
             tbM = np.zeros((L + 1, M_ex + 1), dtype=np.uint8)
             dpM[0, 0] = 0.0
             for j in range(1, M_ex + 1):
-                dpX[0, j] = gap_open + (j - 1) * gap_ext
+                dpX[0, j] = (del_open_c[0] if j == 1 else dpX[0, j - 1] + del_ext_c[j - 1])
             for i in range(1, L + 1):
                 dpY[i, 0] = gap_open + (i - 1) * gap_ext
 
@@ -1062,7 +1088,7 @@ class Cladon:
                     if y0 > best_p: best_p = y0; st_p = 2
                     dpM[i, j] = best_p + srow[j - 1]
                     tbM[i, j] = st_p
-                    dpX[i, j] = max(dpM[i, j - 1] + gap_open, dpX[i, j - 1] + gap_ext)
+                    dpX[i, j] = max(dpM[i, j - 1] + del_open_c[j - 1], dpX[i, j - 1] + del_ext_c[j - 1])
                     dpY[i, j] = max(dpM[i - 1, j] + gap_open, dpY[i - 1, j] + gap_ext)
 
             # Backtrack
@@ -1077,7 +1103,7 @@ class Cladon:
                     i -= 1; j -= 1
                 elif state == 1 and j > 0:
                     # Gap in new sequence (advance existing column j)
-                    state = 0 if (dpM[i, j - 1] + gap_open >= dpX[i, j - 1] + gap_ext) else 1
+                    state = 0 if (dpM[i, j - 1] + del_open_c[j - 1] >= dpX[i, j - 1] + del_ext_c[j - 1]) else 1
                     j -= 1
                 elif i > 0:
                     # Insertion in new sequence before column j
@@ -1122,7 +1148,7 @@ class Cladon:
         M_tot = len(out_seqs[0]) if out_seqs else 0
         return MSAResult(
             names=out_names, aligned_seqs=out_seqs, alphabet=alphabet,
-            col_reliability=np.ones(M_tot, dtype=np.float32),
+            col_reliability=np.array([sum(1 for s in out_seqs if s[c] != '-') / max(1, len(out_seqs)) for c in range(M_tot)], dtype=np.float32),
             homologous=None, homology_z=float("nan"), homology_p=float("nan"),
             stats={
                 "time_s": round(time.perf_counter() - t0, 4),
@@ -1141,15 +1167,20 @@ class Cladon:
         use_c20_model: bool = False,
         collapse_polytomies: bool = False,
         min_support_collapse: float = 0.95,
+        pbx_group_by: str = "cluster",
     ) -> PhyloResult:
         t0 = time.perf_counter()
         homologous: Optional[bool] = None
         col_gamma = None
+        pbx_meta: Optional[Dict[str, object]] = None
         if isinstance(aligned, MSAResult):
             records = list(zip(aligned.names, aligned.aligned_seqs))
             alphabet = aligned.alphabet
             homologous = aligned.homologous
             col_gamma = aligned.col_reliability.astype(np.float64)
+        elif is_pbx_source(aligned):
+            records, pbx_meta = pbx_profiles_to_dna_records(aligned, group_by=pbx_group_by)
+            alphabet = "dna"
         elif isinstance(aligned, (str, os.PathLike)):
             records = parse_fasta(aligned)
         else:
@@ -1157,6 +1188,7 @@ class Cladon:
 
         names_raw = [r[0] for r in records]
         seqs_raw  = [s if s.isupper() else s.upper() for _, s in records]
+        del records
         if len(seqs_raw) > 0:
             lens_set = {len(s) for s in seqs_raw}
             if len(lens_set) != 1:
@@ -1230,7 +1262,7 @@ class Cladon:
             pi_init, ev_init, U_init, Uinv_init = pi_d, ev_d, U_d, Uinv_d
             c20_pi = c20_ev = c20_U = c20_Uinv = None
 
-        del table, weights
+        del table, weights, counts
         col_struct_cls = None
         if is_prot and use_c20_model and N > 0 and M > 0:
             canon_seqs = [seqs_raw[i] for i in order]
@@ -1250,6 +1282,11 @@ class Cladon:
                             col_q3[c] += q3[st + r]
                         r += 1
             col_struct_cls = np.ascontiguousarray(np.argmax(col_q3, axis=1), dtype=np.int32)
+            del canon_seqs, ug_seqs, flat, q3, col_q3
+
+        # At this point the encoded alignment suffices, even for a CPU retry.
+        # Release the parsed strings before allocating tree workspaces.
+        del seqs_raw, order
 
         dist_init = None   # only two taxa and the optional models start from distances
         if M > 0 and (N == 2 or (N <= 512 and (use_indel_model or use_c20_model))):
@@ -1336,6 +1373,7 @@ class Cladon:
                 "n_rate_categories": used_R,
                 "tree_scaling_path": t_path,
                 "tree_device": "cuda" if lib is not self.lib else "cpu",
+                **(pbx_meta or {}),
             },
         )
 
@@ -1345,9 +1383,14 @@ class Cladon:
         alphabet: str = "auto",
         run_null_calibration: bool = True,
         struct_3di: Optional[Dict[str, str] | str] = None,
+        pbx_filter: Optional[object] = None,
+        pbx_min_cells: int = 1,
         **tree_kwargs,
     ) -> Tuple[MSAResult, PhyloResult]:
-        msa = self.align(records, alphabet=alphabet, run_null_calibration=run_null_calibration, struct_3di=struct_3di)
+        msa = self.align(
+            records, alphabet=alphabet, run_null_calibration=run_null_calibration,
+            struct_3di=struct_3di, pbx_filter=pbx_filter, pbx_min_cells=pbx_min_cells,
+        )
         tree = self.infer_tree(msa, alphabet=msa.alphabet, **tree_kwargs)
         return msa, tree
 
@@ -1359,9 +1402,12 @@ def align(
     device: str = "auto",
     run_null_calibration: bool = True,
     struct_3di: Optional[Dict[str, str] | str] = None,
+    pbx_filter: Optional[object] = None,
+    pbx_min_cells: int = 1,
 ) -> MSAResult:
     return Cladon(device=device).align(
-        records, alphabet=alphabet, run_null_calibration=run_null_calibration, struct_3di=struct_3di
+        records, alphabet=alphabet, run_null_calibration=run_null_calibration,
+        struct_3di=struct_3di, pbx_filter=pbx_filter, pbx_min_cells=pbx_min_cells,
     )
 
 
@@ -1384,6 +1430,7 @@ def infer_tree(
     use_c20_model: bool = False,
     collapse_polytomies: bool = False,
     min_support_collapse: float = 0.95,
+    pbx_group_by: str = "cluster",
 ) -> PhyloResult:
     return Cladon(device=device).infer_tree(
         aligned,
@@ -1392,6 +1439,7 @@ def infer_tree(
         use_c20_model=use_c20_model,
         collapse_polytomies=collapse_polytomies,
         min_support_collapse=min_support_collapse,
+        pbx_group_by=pbx_group_by,
     )
 
 
@@ -1402,8 +1450,11 @@ def align_and_tree(
     device: str = "auto",
     run_null_calibration: bool = True,
     struct_3di: Optional[Dict[str, str] | str] = None,
+    pbx_filter: Optional[object] = None,
+    pbx_min_cells: int = 1,
     **tree_kwargs,
 ) -> Tuple[MSAResult, PhyloResult]:
     return Cladon(device=device).align_and_tree(
-        records, alphabet=alphabet, run_null_calibration=run_null_calibration, struct_3di=struct_3di, **tree_kwargs
+        records, alphabet=alphabet, run_null_calibration=run_null_calibration,
+        struct_3di=struct_3di, pbx_filter=pbx_filter, pbx_min_cells=pbx_min_cells, **tree_kwargs,
     )
