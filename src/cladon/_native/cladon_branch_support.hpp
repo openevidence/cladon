@@ -147,6 +147,79 @@ struct Resampling {
     Array<uint8_t> rare;
     Array<int> frequent;      // exact counts through INT_MAX; cast only in the likelihood sum
 
+    // Across all rows the sum of the counts is known before a panel is
+    // generated: every draw has exactly `sites` observations. Encode k as
+    // k zero bits and a one. Align each row to a word so rows can be written
+    // in parallel without atomics. The total padding is at most 63 bits/row.
+    vector<uint64_t> words;
+    vector<size_t> row;
+    bool complete = false;
+    size_t transcript(size_t room) {
+        if (window == patterns) return room;  // hold(0) already persists
+        const uint64_t payload = (uint64_t(sites) + patterns) * DRAWS;
+        const uint64_t capacity = (payload + uint64_t(patterns) * 63) / 64;
+        const uint64_t bytes = capacity * sizeof(uint64_t) + (uint64_t(patterns) + 1) * sizeof(size_t);
+        const uint64_t charge = (bytes + sizeof(float) - 1) / sizeof(float);
+        if (charge + GROUP > room) return room;
+        words.resize((size_t)capacity);
+        row.resize((size_t)patterns + 1);
+        return room - (size_t)charge;
+    }
+    void record(int first, int size) {
+        const int end = first + size;
+        auto visit = [&](int c, auto fn) {
+            const int k = place[c];
+            if (k >= 0) fn(rare.data() + (size_t)k * WIDTH);
+            else fn(frequent.data() + (size_t)~k * WIDTH);
+        };
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static)
+#endif
+        for (int c = first; c < end; ++c) visit(c, [&](const auto* p) {
+            row[c + 1] = (std::accumulate(p, p + DRAWS, size_t(0)) + DRAWS + 63) / 64;
+        });
+        for (int c = first; c < end; ++c) row[c + 1] += row[c];
+        require(row[end] <= words.size(), "support transcript exceeds draw total");
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static)
+#endif
+        for (int c = first; c < end; ++c) visit(c, [&](const auto* p) {
+            uint64_t* w = words.data() + row[c];
+            std::fill_n(w, row[c + 1] - row[c], 0);
+            size_t start = 0;
+            for (int i = 0; i < DRAWS; ++i) {
+                start += p[i];
+                w[start / 64] |= uint64_t(1) << (start % 64);
+                ++start;
+            }
+        });
+        complete = end == patterns;
+    }
+    void replay(int first, int size) {
+        int bytes = 0;
+        for (int c = first; c < first + size; ++c) bytes += place[c] >= 0;
+        rare.resize((size_t)bytes * WIDTH);
+        frequent.resize((size_t)(size - bytes) * WIDTH);
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static)
+#endif
+        for (int c = first; c < first + size; ++c) {
+            auto unpack = [&](auto* p) {
+                size_t start = 0;
+                for (size_t j = row[c]; j < row[c + 1]; ++j) {
+                    for (uint64_t x = words[j]; x; x &= x - 1) {
+                        const size_t bit = (j - row[c]) * 64 + std::countr_zero(x);
+                        *p++ = (int)(bit - start);
+                        start = bit + 1;
+                    }
+                }
+            };
+            const int k = place[c];
+            if (k >= 0) unpack(rare.data() + (size_t)k * WIDTH);
+            else unpack(frequent.data() + (size_t)~k * WIDTH);
+        }
+    }
+
     static int sum_sites_checked(const vector<int>& w) {
         int64_t total_sites = 0;
         for (int v : w) {
@@ -164,6 +237,7 @@ struct Resampling {
         offset = k * DRAWS;
         strata = panels * DRAWS;
         from = -1;
+        complete = false;
     }
 
     void hold(int first) {
@@ -175,6 +249,7 @@ struct Resampling {
         from = first;
         const int size = std::min(window, patterns - first);
         rare.clear(); frequent.clear();
+        if (complete) { replay(first, size); return; }
         rare.reserve((size_t)size * WIDTH);
         constexpr int TILE = 256;                     // scratch storage only
         const int depth = std::min(size, TILE);
@@ -250,9 +325,15 @@ struct Resampling {
                 place[first + start + c] = *std::max_element(row, row + DRAWS) <= 255 ? store(rare) : ~store(frequent);
             }
         }
+        if (!words.empty()) record(first, size);
     }
     // Sums of every row of site values over every resampled alignment, [row][WIDTH].
     void sum(const float* x, int rows, AlignedArray<float>& y) {
+        append(x, rows, y, 0, patterns);
+    }
+    // x contains the next contiguous interval [begin,begin+width) of
+    // every row. Exactly one FMA chain runs through all its intervals.
+    void append(const float* x, int rows, AlignedArray<float>& y, int begin, int width) {
         constexpr int DEPTH = 256;
         y.size((size_t)rows * WIDTH + 1);
         if (patterns == 0 || rows <= 0) {
@@ -261,9 +342,11 @@ struct Resampling {
         }
         const int lanes = zmm_cpu() ? 32 : 16, panels = WIDTH / lanes;
         const auto run = CLADON_PICK(add_counts);
-        for (int first = 0; first < patterns; first += window) {
-            hold(first);
-            const int size = std::min(window, patterns - first);
+        const int end = begin + width;
+        for (int first = begin, size; first < end; first += size) {
+            const int at = (first / window) * window;
+            hold(at);
+            size = std::min(end - first, window - (first - at));
 #ifdef _OPENMP
             #pragma omp parallel
 #endif
@@ -282,7 +365,7 @@ struct Resampling {
                             if (k >= 0) { const uint8_t* t = rare.data() + (size_t)k * WIDTH + p * lanes; for (int j = 0; j < lanes; ++j) o[j] = (float)t[j]; }
                             else std::copy_n(frequent.data() + (size_t)~k * WIDTH + p * lanes, lanes, o);
                         }
-                        run(x + first + c0, patterns, pack.data(), sites, y.get() + p * lanes, WIDTH, rows);
+                        run(x + (first - begin) + c0, width, pack.data(), sites, y.get() + p * lanes, WIDTH, rows);
                     }
                 }
             }
@@ -338,9 +421,11 @@ template<int S> inline size_t site_tile(const TreeEngine<S>& engine, size_t rele
     return Resampling::GROUP; // keep the existing device slab
 #else
     const size_t masks = (size_t)engine.g.E * sizeof(std::bitset<DRAWS>) * workers();
-    // A site pass still has to carry directed messages. Only credit the
-    // bytes of the old parsimony workspace that can coexist with these.
-    const size_t live = engine.input.size() * TreeEngine<S>::MSG * std::max(workers(), RATES);
+    // For a cut carrying m <= M floats per rate, a shared wave uses
+    // max(RATES, min(workers, floor(cache / m))) such messages. Private
+    // messages fit the cache or run on one worker. Bound every cut at once.
+    const size_t M = engine.input.size() * TreeEngine<S>::MSG;
+    const size_t live = std::max(RATES * M, std::min(workers() * M, engine.reusable()));
     const size_t old = released / sizeof(float);
     return std::max(Resampling::GROUP + masks / sizeof(float), old - std::min(old, live));
 #endif
@@ -365,23 +450,55 @@ template<int S> void support_panel(TreeEngine<S>& engine, const Tree& t, double 
 
     // Branches that would have no length: the likelihood falls as soon as they get one.
     vector<uint8_t> bare(g.E, 0);
-    const size_t room = site_tile(engine, released);
+    const size_t room = resampled.transcript(site_tile(engine, released));
+    // When the whole count matrix persists, a single tile is shared
+    // by each complete site row and its concurrent row of draw sums.
+    // The rest of the released space can still carry extra site rows.
+#ifdef CLADON_CUDA
+    const size_t sites = room;
+#else
+    const bool resident = resampled.window == resampled.patterns;
+    const size_t sites = resident ? room - GROUP * WIDTH / (P + WIDTH) : room;
+#endif
+    const size_t full = std::max<size_t>(1, sites / std::max<size_t>(1, P));
+    // There are two ways to bound the site table. Keep whole rows if
+    // they fit. Otherwise hold the draw rows and the corresponding
+    // transition bank, and stream canonical pattern windows through them.
+    auto frontier = [&](size_t arms) {
+#ifdef CLADON_CUDA
+        (void)arms;
+        return full;
+#else
+        if (resident) return full;
+        const size_t rows = GROUP / WIDTH;
+        const size_t available = arms ? engine.reusable() / (arms * TreeEngine<S>::M * RATES) : rows;
+        return std::max(full, std::min(rows, available));
+#endif
+    };
+    auto depth = [&](size_t rows, size_t arms) {
+        if (full == frontier(arms)) return (int)P;
+        return (int)std::min(P, std::max<size_t>(1, room / rows));
+    };
     for (size_t from = 0, size; from < inner.size(); from += size) {
-        size = std::min(inner.size() - from, std::max<size_t>(1, room / std::max<size_t>(1, P)));
+        size = std::min(inner.size() - from, frontier(0));
         const vector<int> edges(inner.begin() + from, inner.begin() + from + size);
-        x.size(size * P);
-        engine.slopes_at_zero(edges, x.get());
+        const int stride = depth(size, 0);
+        vector<double> slope(size);
+        x.size(size * stride);
+        engine.slopes_at_zero(edges, x.get(), stride, [&](int first, int width) {
+            for (size_t k = 0; k < size; ++k) for (int c = 0; c < width; ++c)
+                slope[k] += (double)engine.data.weight[first + c] * (double)x.get()[k * width + c];
+            if ((size_t)stride < P) resampled.append(x.get(), (int)size, sum, first, width);
+        });
         for (size_t start = 0; start < size; start += GROUP / WIDTH) {
             const int rows = (int)std::min(size - start, GROUP / WIDTH);
 #ifdef CLADON_CUDA
             engine.gpu.run_resample_sum(resampled, x.get() + start * P, rows, DRAWS, sum);
 #else
-            resampled.sum(x.get() + start * P, rows, sum);
+            if ((size_t)stride == P) resampled.sum(x.get() + start * P, rows, sum);
 #endif
             for (size_t k = start; k < start + rows; ++k) {
-                double slope = 0.0;
-                for (size_t c = 0; c < P; ++c) slope += (double)engine.data.weight[c] * (double)x.get()[k * P + c];
-                bare[edges[k]] = !(slope > 0.0);
+                bare[edges[k]] = !(slope[k] > 0.0);
                 for (int b = 0; b < DRAWS; ++b) lost[edges[k]][b] = !(sum.get()[(k - start) * WIDTH + b] > 0.0f);
             }
         }
@@ -421,18 +538,21 @@ template<int S> void support_panel(TreeEngine<S>& engine, const Tree& t, double 
         for (size_t i = 0; i < rivals; ++i) std::copy_n(fit[i].best.begin(), 5, engine.swap[i].t);
     }
     for (size_t from = 0, size; from < rivals; from += size) {
-        size = std::min(rivals - from, std::max<size_t>(1, room / std::max<size_t>(1, P)));
+        size = std::min(rivals - from, frontier(5));
         Pass batch;
         batch.swap.resize(size);
         std::iota(batch.swap.begin(), batch.swap.end(), (int)from);
-        x.size(size * P);
-        engine.sites(batch, x.get());
+        const int stride = depth(size, 5);
+        x.size(size * stride);
+        engine.sites(batch, x.get(), stride, [&](int first, int width) {
+            if ((size_t)stride < P) resampled.append(x.get(), (int)size, sum, first, width);
+        });
         for (size_t start = 0; start < size; start += GROUP / WIDTH) {
             const int rows = (int)std::min(size - start, GROUP / WIDTH);
 #ifdef CLADON_CUDA
             engine.gpu.run_resample_sum(resampled, x.get() + start * P, rows, DRAWS, sum);
 #else
-            resampled.sum(x.get() + start * P, rows, sum);
+            if ((size_t)stride == P) resampled.sum(x.get() + start * P, rows, sum);
 #endif
             for (int i = 0; i < rows; ++i) {
                 const int e = engine.swap[from + start + i].e;
@@ -491,21 +611,24 @@ template<int S> void support_panel(TreeEngine<S>& engine, const Tree& t, double 
         // Score each site table once, then stream its smaller batches of
         // draws, never splitting the places of one detached subtree.
         for (int i = 0, j; i < n; i = j) {
-            for (j = i; j < n && (i == j || (size_t)(j - i) * P < room || engine.move[j].d == engine.move[j - 1].d); ++j) {}
+            for (j = i; j < n && (i == j || (frontier(4) == full ? (size_t)(j - i) * P < sites : (size_t)(j - i) < frontier(4)) || engine.move[j].d == engine.move[j - 1].d); ++j) {}
             Pass batch;
             for (int k = i; k < j; ++k) batch.move.push_back(k);
-            x.size((size_t)(j - i) * P);
-            engine.sites(batch, x.get());
+            const int stride = depth(j - i, 4);
+            x.size((size_t)(j - i) * stride);
+            engine.sites(batch, x.get(), stride, [&](int first, int width) {
+                if ((size_t)stride < P) resampled.append(x.get(), j - i, sum, first, width);
+            });
             for (int from = i, to; from < j; from = to) {
                 vector<int> first;                             // of every subtree
-                for (to = from; to < j && (to == from || (size_t)(to - from) * WIDTH < GROUP || engine.move[to].d == engine.move[to - 1].d); ++to)
+                for (to = from; to < j && ((size_t)stride < P || to == from || (size_t)(to - from) * WIDTH < GROUP || engine.move[to].d == engine.move[to - 1].d); ++to)
                     if (to == from || engine.move[to].d != engine.move[to - 1].d) first.push_back(to);
                 const int subtrees = (int)first.size();
                 first.push_back(to);
 #ifdef CLADON_CUDA
                 engine.gpu.run_resample_sum(resampled, x.get() + (size_t)(from - i) * P, to - from, DRAWS, sum);
 #else
-                resampled.sum(x.get() + (size_t)(from - i) * P, to - from, sum);
+                if ((size_t)stride == P) resampled.sum(x.get() + (size_t)(from - i) * P, to - from, sum);
 #endif
                 // A row of votes belongs to just one placement, not to an entire
                 // tree. Accumulate the rows once, after the independent maxima.

@@ -129,7 +129,7 @@ template<int S> struct TreeSearch {
         vector<array<Fit<5>, 2>> swaps;                // the interchanges around every edge
     } known;
 
-    explicit TreeSearch(const Data<S>& d) : data(d), engine(d), fitch(d, &engine.scratch), warm(2 * d.n - 2, 1) {
+    explicit TreeSearch(const Data<S>& d) : data(d), engine(d), fitch(d, &engine.scratch, engine.survey_bytes()), warm(2 * d.n - 2, 1) {
         const int E = 2 * d.n - 3;
         known.first.assign(2 * E + 1, 0);
         known.gap.resize(2 * E);
@@ -145,57 +145,116 @@ template<int S> struct TreeSearch {
         warm.assign(g.V_cnt, 0);
         for (const Move& q : moves) mark(g, q);
     }
+    // A parsimony sweep needs only the assignment of rate classes,
+    // not the likelihood engine's reordered alignment or work arenas.
+    // For out-of-cache surveys release them first; restore exactly
+    // the same site permutation when the sweep returns.
+    void begin_survey() {
+        if (!fitch.compact()) return;
+        engine.release_scratch();
+        Array<uint8_t>().swap(engine.tips);
+    }
+    void end_survey() {
+        if (!engine.tips.empty()) return;
+        const size_t released = fitch.release();
+        engine.tips.resize((size_t)engine.blocks() * data.n * TreeEngine<S>::W, S);
+        // Only the excess is available to the next likelihood site table.
+        fitch.retired = released - std::min(released, engine.tips.capacity());
+        engine.place_sites();
+    }
+
     // Only subtrees with a change on their branch can gain by moving.
-    bool movable(const Graph& g, int d) const { return g.src[d ^ 1] >= g.n && Fitch<S>::conflicts(fitch.msg[d], fitch.msg[d ^ 1], fitch.width) > 0; }
+    bool movable(const Graph& g, int d) const { return g.src[d ^ 1] >= g.n && (fitch.compact() ? fitch.changed[d/2] : Fitch<S>::conflicts(fitch.msg[d], fitch.msg[d ^ 1], fitch.width)>0); }
 
     // ---------------------------------------------------------------------------------------------
     // Start tree
     // ---------------------------------------------------------------------------------------------
     // Stepwise addition: the most complete sequences first, each on the branch where it costs fewest extra changes. The state sets
     // of both directions of every branch are kept current; an update stops where a set no longer changes.
-    Tree grow() const {
+    Tree grow() {
+        if constexpr (S > 4) if (fitch.compact()) fitch.pack_tips();
         const int n = data.n, E = 2 * n - 3, width = fitch.width;
         const size_t bytes = (size_t)width * sizeof(Word);
-        auto leaf = [&](int u) { return fitch.leaves.get() + (size_t)u * width; };
+        const bool lazy = fitch.compact();
+        const size_t vertices = n - 2;
+        // The k internal vertices form a tree. If h are hidden, at
+        // least max(h,k-h) edges cross to visible vertices (k>1).
+        // Of the 2(k-1) internal directions, the hidden sources need
+        // no rows. Recycle their slots on each split.
+        const size_t rows = lazy ? (n > 3 ? 3 * vertices / 2 - 2 : 0) : 3 * vertices;
+        AlignedArray<Word> set(rows * width), fresh(width), query(lazy ? width : 0);
+        size_t used = 0;
+        vector<Word*> spare, direction(2 * E);
+        vector<uint8_t> hidden(2 * n - 2, 0);
+        auto take = [&]() {
+            if (!spare.empty()) {
+                Word* p = spare.back(); spare.pop_back();
+                return p;
+            }
+            require(used < rows, "too many live parsimony rows");
+            return set.get() + used++ * width;
+        };
+        auto leaf = [&](int u) { return lazy ? nullptr : fitch.leaves.get() + (size_t)u * width; };
+        auto tip = [&](int u) -> const Word* {
+            if constexpr (S > 4) if (lazy) return fitch.template leaf<false>(u, query.get());
+            return leaf(u);
+        };
         vector<int> observed(n, 0), order(n), src(2 * E);
-        for (int u = 0; u < n; ++u) for (int k = 0; k < width; ++k) observed[u] += Fitch<S>::Sets::observed(leaf(u)[k]);
+        for (int u = 0; u < n; ++u) {
+            const auto* w = tip(u);
+            for (int k = 0; k < width; ++k) observed[u] += Fitch<S>::Sets::observed(w[k]);
+        }
         std::iota(order.begin(), order.end(), 0);
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return observed[a] > observed[b]; });
-
-        // Each interior vertex owns three rows; the opposite sides of
-        // pendant edges already live in the observations.
-        AlignedArray<Word> set((size_t)3 * (n - 2) * width), fresh(width);
-        vector<Word*> direction(2 * E);
-        Word* next = set.get();
-        auto take = [&]() { Word* p = next; next += width; return p; };
         vector<array<int, 3>> leaving(2 * n - 2, {-1, -1, -1});
-        auto at = [&](int d) { return direction[d]; };
-        auto join = [&](int out, int x, int y) { Fitch<S>::merge(at(out), at(x), at(y), width); };
+        typename Kernels::Growth index(n, width, direction, engine.reusable() * sizeof(float));
+        if (lazy) index.defer(src.data(), leaving.data(), fitch);
+        auto materialize = [&](int d) {
+            const int u = src[d];
+            if (direction[d] || u < n || (lazy && (hidden[u] || src[d ^ 1] < n))) return;
+            int a = -1;
+            for (int e : leaving[u]) if (e != d) {
+                if (a < 0) a = e ^ 1;
+                else {
+                    direction[d] = take();
+                    index.join(direction[d], a, e ^ 1);
+                }
+            }
+        };
+        // Removing an edge can expose its visible endpoint. Hide it
+        // if all its new neighbors are visible. No vertex ever becomes
+        // visible again; only these endpoints need examination.
+        auto expose = [&](int u) {
+            if (u < n || hidden[u]) return;
+            for (int d : leaving[u]) if (hidden[src[d ^ 1]]) return;
+            hidden[u] = 1;
+            for (int d : leaving[u]) if (direction[d]) {
+                spare.push_back(direction[d]); direction[d] = nullptr;
+            }
+        };
+        hidden[n] = lazy;
         for (int k = 0; k < 3; ++k) {
             src[2 * k] = order[k]; src[2 * k + 1] = n;
             leaving[order[k]][0] = 2 * k; leaving[n][k] = 2 * k + 1;
-            direction[2 * k] = leaf(order[k]); direction[2 * k + 1] = take();
+            direction[2 * k] = leaf(order[k]);
         }
-        for (int k = 0; k < 3; ++k) { join(2 * k + 1, 2 * ((k + 1) % 3), 2 * ((k + 2) % 3)); }
-
-        typename Kernels::Growth index(n, width, direction);
+        for (int k = 0; k < 3; ++k) materialize(2 * k + 1);
         vector<int> todo;
         for (int i = 3; i < n; ++i) {
             const int x = order[i], count = 2 * i - 3, c = n + i - 2;
-            const auto best = index.nearest(leaf(x), count);
-            // edge e = (u, v) becomes (u, c); f = (c, v); h = (c, x)
-            const int e = best.edge, f = count, h = count + 1, v = src[2 * e + 1];
+            const auto best = index.nearest(tip(x), count);
+            // Edge e = (u, v) becomes (u, c); f = (c, v); h = (c, x).
+            const int e = best.edge, f = count, h = count + 1;
+            const int u = src[2 * e], v = src[2 * e + 1];
             src[2 * e + 1] = src[2 * f] = src[2 * h] = c;
             src[2 * f + 1] = v; src[2 * h + 1] = x;
             for (int& d : leaving[v]) if (d == 2 * e + 1) d = 2 * f + 1;
             leaving[c] = {2 * e + 1, 2 * f, 2 * h};
             leaving[x][0] = 2 * h + 1;
-            direction[2 * f + 1] = direction[2 * e + 1];
+            direction[2 * f + 1] = direction[2 * e + 1]; direction[2 * e + 1] = nullptr;
             direction[2 * h + 1] = leaf(x);
-            direction[2 * e + 1] = take(); direction[2 * f] = take(); direction[2 * h] = take();
-            join(2 * e + 1, 2 * f + 1, 2 * h + 1);
-            join(2 * f, 2 * e, 2 * h + 1);
-            join(2 * h, 2 * e, 2 * f + 1);
+            if (lazy) { expose(c); expose(u); expose(v); }
+            for (int d : {2 * e, 2 * f + 1, 2 * e + 1, 2 * f, 2 * h}) materialize(d);
             index.split(e, f, h);
             todo.assign({2 * e + 1, 2 * f});
             while (!todo.empty()) {
@@ -205,11 +264,15 @@ template<int S> struct TreeSearch {
                 int out[2], k = 0;
                 for (int q : leaving[end]) if (q != (d ^ 1)) out[k++] = q;
                 for (int j = 0; j < 2; ++j) {
-                    Fitch<S>::merge(fresh.get(), at(d), at(out[1 - j] ^ 1), width);
-                    if (std::memcmp(fresh.get(), at(out[j]), bytes) == 0) continue;
-                    std::memcpy(at(out[j]), fresh.get(), bytes);
+                    // Through a hidden vertex take one more step. A
+                    // visible neighbor still stops on an equal message.
+                    if (auto* row = direction[out[j]]) {
+                        index.join(fresh.get(), d, out[1 - j] ^ 1);
+                        if (std::memcmp(fresh.get(), row, bytes) == 0) continue;
+                        std::memcpy(row, fresh.get(), bytes);
+                    }
                     index.touch(out[j] / 2);
-                    todo.push_back(out[j]);
+                    if (src[out[j] ^ 1] >= n) todo.push_back(out[j]);
                 }
             }
         }
@@ -226,7 +289,7 @@ template<int S> struct TreeSearch {
     void shorten(Tree& t) {
         struct Best { int d = -1, z = -1, gain = 0; };
         fitch.refresh(t);
-        int length = fitch.length();
+        auto length = fitch.length();
         bool everywhere = true;
         while (true) {
             const Graph g = fitch.g;
@@ -259,7 +322,7 @@ template<int S> struct TreeSearch {
                 for (int i = 0; i < n; ++i) apply(best[take[i]], u);
                 u.rebuild_adj();
                 fitch.refresh(u);
-                const int now = fitch.length();
+                const auto now = fitch.length();
                 if (now < length) { length = now; t = std::move(u); shorter = true; }
             }
             if (!shorter) { fitch.refresh(t); if (everywhere) return; }
@@ -383,6 +446,7 @@ template<int S> struct TreeSearch {
     // of the noise over the m places. Next to a change means that the subtree or the place is.
     void nominate(const Tree& t, const Model<S>& m, Scope scope) {
         fitch.arrange(engine.modal.data());
+        begin_survey();
         fitch.refresh(t);
         fitch.survey();
         const Graph& g = fitch.g;
@@ -460,6 +524,8 @@ template<int S> struct TreeSearch {
             fitch.select_edges(eligible.data());
             gather(false);
         }
+        fitch.discard_ribbons();
+        end_survey();
         known.first.assign(2 * g.E + 1, 0);
         for (int d = 0; d < 2 * g.E; ++d) known.first[d + 1] = known.first[d] + where[d][2];
         known.offers.resize(known.first.back());
@@ -514,6 +580,7 @@ template<int S> struct TreeSearch {
 
     vector<array<int, 2>> near_places(const Tree& t, const Model<S>& m) {
         fitch.arrange(engine.modal.data());
+        begin_survey();
         fitch.refresh(t);
         fitch.survey();
         const Graph& g = fitch.g;
@@ -544,6 +611,7 @@ template<int S> struct TreeSearch {
                 frontier.collect(chosen[d]);
             }
         }
+        end_survey();
         vector<array<int, 2>> out;
         for (int d = 0; d < 2 * g.E; ++d) for (int z : chosen[d]) out.push_back({d, z});
         return out;
@@ -840,9 +908,12 @@ template<int S> struct TreeSearch {
     }
 
     Tree start() {
+        fitch.arrange(nullptr);
+        begin_survey();
         Tree t = grow();
         shorten(t);
         measure(t);
+        end_survey();
         return t;
     }
 
@@ -912,23 +983,39 @@ template<int S> struct TreeSearch {
     vector<Rearrangement> opportunities(double tol) {
         const int P = data.p, swaps = (int)engine.swap.size(), K = swaps + (int)engine.move.size();
         const size_t room = site_tile(engine, fitch.release());
-        const int group = (int)std::min<size_t>({(size_t)K, 2 * (size_t)engine.g.E, std::max<size_t>(1, room / std::max(1, P))});      // memory only
-        AlignedArray<float> x((size_t)group * P);
+        size_t limit = std::max<size_t>(1, room / std::max(1, P));
+#ifndef CLADON_CUDA
+        limit = std::max(limit, engine.reusable() / (5 * TreeEngine<S>::M * RATES));
+#endif
+        const int group = (int)std::min<size_t>({(size_t)K, 2 * (size_t)engine.g.E, limit});
+        int step = P;
+#ifndef CLADON_CUDA
+        step = (int)std::min<size_t>(P, std::max<size_t>(1, room / std::max(1, group)));
+#endif
+        AlignedArray<float> x((size_t)group * step);
         vector<double> score(K);
         for (int from = 0; from < K; from += group) {
             const int size = std::min(group, K - from);
             Pass p;
             for (int k = from; k < from + size; ++k) (k < swaps ? p.swap : p.move).push_back(k < swaps ? k : k - swaps);
-            engine.sites(p, x.get());
+            vector<array<double, 2>> moments(size);
+            engine.sites(p, x.get(), step, [&](int first, int width) {
+#ifdef _OPENMP
+                #pragma omp parallel for schedule(static)
+#endif
+                for (int k = 0; k < size; ++k) {
+                    auto& [mean, second] = moments[k];
+                    for (int c = 0; c < width; ++c) {
+                        const double v = x.get()[(size_t)k * width + c], w = data.weight[first + c];
+                        mean += v * w; second += v * v * w;
+                    }
+                }
+            });
 #ifdef _OPENMP
             #pragma omp parallel for schedule(static)
 #endif
             for (int k = 0; k < size; ++k) {
-                double mean = 0.0, second = 0.0;
-                for (int c = 0; c < P; ++c) {
-                    const double v = x.get()[(size_t)k * P + c], w = data.weight[c];
-                    mean += v * w; second += v * v * w;
-                }
+                const auto [mean, second] = moments[k];
                 const double sigma = std::sqrt(std::max(0.0, second - mean * mean / data.m));
                 // For z = mean/sigma <= -1 the normal excess over zero is
                 // below sigma/|z| (Mills' bound), never enough to pay the

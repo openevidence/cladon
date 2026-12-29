@@ -2092,7 +2092,6 @@ struct UnifiedSolver {
                             }
                         }
 
-                        vector<vector<pair<int, float>>> col_hits_per_u(G.size());
                         vector<pairs::Sparse> tpl_post(G.size());
                         vector<vector<int>> u_m_to_mg(G.size());
 #ifdef _OPENMP

@@ -1,5 +1,26 @@
 # Changelog
 
+## [1.20.0] - 2026-12-29
+
+### Windowed Wide-Alignment Phylogeny, 64-Bit Parsimony, and Production Hardening
+
+- **Windowed likelihood arenas & compact tree storage:** Bounds site-likelihood working memory on wide and ultra-large alignments with 100% bit-exact log-likelihood and Newick parity against v1.19.0 across every empirical and simulated benchmark:
+  - `prot_94` (94 × 270,580 aa, 8 threads): **445.51 s -> 286.74 s (1.55x faster)** and **495.3 MB -> 277.7 MB (-217.6 MB)**, bit-exact LL `-6089818.473484`.
+  - `yule_100k_prot_1200` (100,000 × 1,200 aa, 16 threads): **507.25 s -> 499.20 s** and **3582.2 MB -> 2839.7 MB (-742.5 MB, 2.77 GiB)**, bit-exact LL `-20379193.559058`.
+  - `yule_100k_prot_4800` (100,000 × 4,800 aa = 480M symbols, 8 threads): peak RSS **3515.73 MiB (3.43 GiB)** in **1872.1 s**.
+  - `dna_404` (9.01 -> 7.50 s, 1.20x), `dna_500` (1.50 -> 1.33 s, 1.13x), `prot_140` (1.13 -> 0.92 s, 1.23x), `dna_994` (6.47 -> 6.29 s), `yule_50k_prot_600` (200.6 -> 195.5 s), and `yule_100k_dna` (202.8 -> 202.1 s): all 100% bit-exact LL and Newick parity.
+  - Bare-driver NVIDIA L4 GPU (`0` PyTorch, `0` `nvcc`): 6/6 `CPU == CUDA` bit-exact parity up to `65,536` and `100,000` taxa (`67 passed, 3 skipped`).
+- **64-bit whole-tree parsimony accumulation:** Accumulates total parsimony scores in `int64_t` so ultra-wide/mega-taxon trees exceeding `2^31 - 1` total substitutions never overflow signed 32-bit counters.
+- **Compiler, FMA, and `ctypes` alignment hardening:**
+  - Balanced `#pragma GCC push_options / optimize("fp-contract=off") / pop_options` in `cladon_pathml.hpp` and `cladon_phylo_core.hpp`, zero-count `0.0 * -inf` guard, and `tip_slope` reuse clearing.
+  - Full 10/10 `-Wall -Wextra -Werror` clean matrix including Clang 19 `-O3 -march=x86-64-v3 -fopenmp -Werror` (CPU and CUDA driver).
+  - Enforced C-contiguous natural alignment (`np.require(..., requirements=["C", "A"])`) at all `ctypes` array handoffs for NumPy 2.x/2.6+ safety.
+- **`.pbx` single-cell ingestion & CLI UX hardening:**
+  - Added RFC-1951 (`1,032x`) decompression pre-allocation ceiling, pre-decompression shard `nnz` bounds, additive duplicate `gene_ids` preservation, fractional-EM `float32` parity, and verified non-root `0555` read-only `site-packages` HPC execution (`20/20` zero-`scipy` tests, `138 ms` cold import).
+  - Empty, whitespace-only, non-FASTA, and `<2`-taxon tree inputs now raise `ValueError` (CLI exit code `2` with clear stderr) instead of emitting `();`.
+  - Aligning RNA sequences longer than 400 nt emits one concise `UserWarning` noting the 400-nt local base-pair folding span and the faster `--alphabet dna` option.
+- **MSA parity:** Bit-exact alignment parity against v1.19.0 across `Rfam ncRNA` (20 families: `0.8959` SP / `0.6999` TC, `8.35 -> 7.20 s`) and protein/DNA/RNA families.
+
 ## [1.19.0] - 2026-12-28
 
 ### Added & Changed

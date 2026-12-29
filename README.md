@@ -50,7 +50,7 @@ cladon run family.fasta --aln-out aligned.fasta --tree-out tree.nwk
 ## Headline results
 
 - **Structure-aware protein alignment and base-pair RNA covariation:** Combines amino-acid substitutions, predicted 3Di structural states, profiles, and bundled protein language model features in one unified recursive aligner for proteins, and adds a 16-state base-pair helix covariance model for non-coding RNA that raises total-column accuracy on Rfam families while cutting excess gap columns by more than half.
-- **Large-scale maximum-likelihood phylogenetics up to 100,000 taxa:** Builds 50,000- and 100,000-taxon trees in minutes on CPU using under 4 GB of RAM, and runs identically on a single NVIDIA L4 GPU with no PyTorch or CUDA compiler installed.
+- **Large-scale maximum-likelihood phylogenetics up to 100,000 taxa and 480M symbols:** Windowed likelihood arenas and 64-bit parsimony build 50,000- and 100,000-taxon trees (up to 480 million amino-acid sites) in minutes on CPU under 3.5 GB of RAM, with identical results on a single NVIDIA L4 GPU and no PyTorch or CUDA compiler installed.
 - **Calibrated homology and branch-support controls:** Returns zero false homology calls across 180 unrelated fold, shuffled, and tandem-repeat decoys, zero false high-confidence branches across 145 star-tree controls (with 1 of 40 random protein sets and 4 of 120 equal-length tandem-repeat sets crossing the 1% cutoff), and exact invariance under sequence order, column order, and DNA reverse complement.
 
 ![Protein, large-scale, and non-coding RNA alignment benchmarks](figures/fig1_structural_msa_benchmarks.png)
@@ -78,7 +78,7 @@ Full release notes and historical benchmark tables live in [CHANGELOG.md](CHANGE
   author  = {Tarashansky, Alexander},
   title   = {CLADON: Structure-Aware Multiple Sequence Alignment and Phylogenetic Tree Inference},
   year    = {2026},
-  version = {1.19.0},
+  version = {1.20.0},
   url     = {https://github.com/openevidence/cladon},
   license = {MIT}
 }

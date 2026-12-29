@@ -1,10 +1,9 @@
 """Zero-dependency reader and profile extractor for PBX v1 (.pbx) single-cell files.
 
 Implements the PBX1 v1 binary specification using only Python's standard library
-(`zlib`, `struct`, `json`, `base64`, `urllib.request`) plus `numpy` (delegating
-to `panbiota_atlas.PbxFile` when installed, and supporting optional `zstandard`
-or Python 3.14 `compression.zstd` with transparent pure-stdlib deflate-raw gene
-shard fallback — zero `scipy` required).
+(`zlib`, `struct`, `json`, `base64`, `urllib.request`) plus `numpy` (supporting
+optional `zstandard` or Python 3.14 `compression.zstd` with transparent
+pure-stdlib deflate-raw gene shard fallback — zero `scipy` required).
 """
 from __future__ import annotations
 
@@ -82,11 +81,31 @@ def _has_zstd() -> bool:
         return False
 
 
+# Exact RFC-1951 theoretical maximum deflate expansion ratio: 258 bytes per 2 bits = 1,032x.
+_RFC1951_MAX_RATIO = 1032
+
+
 def _decompress(data: bytes, codec: int, raw_size: int) -> bytes:
+    if raw_size < 0:
+        raise PbxError(f"Negative declared .pbx block size: {raw_size}")
     if codec == CODEC_NONE:
+        if raw_size != len(data):
+            raise PbxError(f"Uncompressed block length {len(data)} != directory size {raw_size}")
         out = bytes(data)
     elif codec == CODEC_DEFLATE:
-        out = zlib.decompress(data, -15, raw_size or 1)
+        max_possible = _RFC1951_MAX_RATIO * max(len(data), 1)
+        if raw_size > max_possible:
+            raise PbxError(
+                f"Declared deflate output size {raw_size} exceeds RFC-1951 ceiling "
+                f"{max_possible} for {len(data)}-byte stream"
+            )
+        dobj = zlib.decompressobj(-15)
+        out = dobj.decompress(data, raw_size + 1)
+        if len(out) > raw_size or dobj.unconsumed_tail:
+            raise PbxError(f"Deflate stream expanded beyond declared directory size {raw_size}")
+        tail = dobj.flush(1)
+        if tail:
+            raise PbxError(f"Deflate stream expanded beyond declared directory size {raw_size}")
     elif codec == CODEC_ZSTD:
         out = None
         try:
@@ -344,11 +363,16 @@ class PbxReader:
         codec = int(t["codec"])
         for i in range(len(starts) - 1):
             a, b = int(starts[i]), int(starts[i + 1])
+            rows_i, nnz_i, raw_i = b - a, int(t["values"][i]), int(t["raw"][i])
+            if rows_i < 0 or nnz_i < 0 or width not in (2, 4) or 4 * rows_i + nnz_i * (width + 1) > raw_i:
+                raise PbxError(
+                    f"Cell chunk {i} header inconsistent: rows={rows_i}, nnz={nnz_i}, width={width}, raw={raw_i}"
+                )
             packed = self._fetch(self.data_offset + int(t["offset"][i]), int(t["size"][i]))
             if (zlib.crc32(packed) & 0xFFFFFFFF) != int(t["crc"][i]):
                 raise PbxError(f"CRC-32 mismatch on cell chunk {i}")
-            raw = _decompress(packed, codec, int(t["raw"][i]))
-            sizes, idx, vals = _decode_shard(raw, b - a, int(t["values"][i]), width, self._lut, max_index=self.n_genes)
+            raw = _decompress(packed, codec, raw_i)
+            sizes, idx, vals = _decode_shard(raw, rows_i, nnz_i, width, self._lut, max_index=self.n_genes)
             yield a, b, sizes, idx.astype(np.int32, copy=False), vals
 
     def iter_gene_shards(self) -> Iterator[tuple[int, int, np.ndarray, np.ndarray, np.ndarray]]:
@@ -362,11 +386,16 @@ class PbxReader:
         codec = int(t["codec"])
         for i in range(len(starts) - 1):
             a, b = int(starts[i]), int(starts[i + 1])
+            rows_i, nnz_i, raw_i = b - a, int(t["values"][i]), int(t["raw"][i])
+            if rows_i < 0 or nnz_i < 0 or width not in (2, 4) or 4 * rows_i + nnz_i * (width + 1) > raw_i:
+                raise PbxError(
+                    f"Gene shard {i} header inconsistent: rows={rows_i}, nnz={nnz_i}, width={width}, raw={raw_i}"
+                )
             packed = self._fetch(self.data_offset + int(t["offset"][i]), int(t["size"][i]))
             if (zlib.crc32(packed) & 0xFFFFFFFF) != int(t["crc"][i]):
                 raise PbxError(f"CRC-32 mismatch on gene shard {i}")
-            raw = _decompress(packed, codec, int(t["raw"][i]))
-            sizes, idx, vals = _decode_shard(raw, b - a, int(t["values"][i]), width, self._lut, max_index=self.n_cells)
+            raw = _decompress(packed, codec, raw_i)
+            sizes, idx, vals = _decode_shard(raw, rows_i, nnz_i, width, self._lut, max_index=self.n_cells)
             yield a, b, sizes, idx.astype(np.int32, copy=False), vals
 
     def _can_use_cell_chunks(self) -> bool:
@@ -558,14 +587,26 @@ def select_expressed_from_pbx(
             ids = reader.gene_ids()
             det = reader.gene_detected_counts()
 
-    exact_expr: set[str] = set()
-    lower_expr: set[str] = set()
+    # Aggregate detected counts additively across duplicate gene_names / gene_ids
+    # (never silently drop or overwrite duplicate gene entries via dict key collision).
+    det_exact: Dict[str, int] = {}
+    det_lower: Dict[str, int] = {}
     for i, d in enumerate(det):
-        if int(d) >= min_cells:
-            for tok in (names[i], ids[i]):
-                if tok:
-                    exact_expr.add(tok)
-                    lower_expr.add(tok.lower())
+        di = int(d)
+        seen_row_exact: set[str] = set()
+        seen_row_lower: set[str] = set()
+        for tok in (names[i], ids[i]):
+            if not tok:
+                continue
+            if tok not in seen_row_exact:
+                det_exact[tok] = det_exact.get(tok, 0) + di
+                seen_row_exact.add(tok)
+            tl = tok.lower()
+            if tl not in seen_row_lower:
+                det_lower[tl] = det_lower.get(tl, 0) + di
+                seen_row_lower.add(tl)
+    exact_expr = {k for k, v in det_exact.items() if v >= min_cells}
+    lower_expr = {k for k, v in det_lower.items() if v >= min_cells}
 
     selected: List[Tuple[str, str]] = []
     for header, seq in seqs:

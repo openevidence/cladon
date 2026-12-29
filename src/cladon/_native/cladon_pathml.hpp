@@ -13,6 +13,13 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#elif defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -270,8 +277,16 @@ inline int column_classes(int n, int m, const uint8_t* raw, int* index, int* cou
 template<int S> struct Data {
     static constexpr uint32_t full = (1u << S) - 1u;
     int n = 0, m = 0, p = 0;
+    // Reweighting a pattern changes m, not the pitch of the borrowed rows.
+    const int stride;
     vector<int> weight;
-    vector<uint8_t> obs; // [n * p] using CLADON uint8 state codes (0..S-1, >=S gap/ambig)
+    // Views into the canonical alignment. As with the tree search, the
+    // caller keeps these states alive for this entire inference.
+    const uint8_t* const rows;
+    vector<int> rep;
+    uint8_t code(int u, int c) const {
+        return std::min<uint8_t>(S, rows[(size_t)u * stride + rep[c]]);
+    }
 
     static inline uint32_t mask(uint8_t x) {
         if constexpr (S == 4) {
@@ -281,21 +296,18 @@ template<int S> struct Data {
             return (x < 20) ? (1u << x) : full;
         }
     }
-    inline uint32_t get(int u, int c) const { return mask(obs[(size_t)u * p + c]); }
+    inline uint32_t get(int u, int c) const { return mask(code(u, c)); }
 
     // Build directly from CLADON's already-canonicalized row-major uint8 matrix [N * M]
-    Data(int n0, int m0, const uint8_t* raw) : n(n0), m(m0), p(0) {
+    Data(int n0, int m0, const uint8_t* raw) : n(n0), m(m0), p(0), stride(m0), rows(raw) {
         require(n >= 3 && m > 0, "a tree needs at least three taxa and one site");
-        vector<int> rep(m);
-        {
-            vector<int> counts(m);
-            p = column_classes<S>(n, m, raw, rep.data(), counts.data());
-            weight.assign(counts.begin(), counts.begin() + p);
-        }
-        obs.resize((size_t)n * (size_t)p);
-        for (int i = 0; i < n; ++i)
-            for (int c = 0; c < p; ++c)
-                obs[(size_t)i * (size_t)p + c] = std::min<uint8_t>(S, raw[(size_t)i * (size_t)m + rep[c]]);
+        rep.resize(m);
+        weight.resize(m);
+        p = column_classes<S>(n, m, rows, rep.data(), weight.data());
+        rep.resize(p);
+        weight.resize(p);
+        rep.shrink_to_fit();
+        weight.shrink_to_fit();
     }
 };
 
@@ -801,3 +813,7 @@ template<int D> struct Info {
 
 } // namespace pathml
 } // namespace cladon
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif

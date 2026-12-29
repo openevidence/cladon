@@ -189,3 +189,114 @@ def test_add_to_alignment_single_occupancy_no_shredding_and_row_order_invariant(
     qi = dict(zip(ri.names, ri.aligned_seqs))["qins"]
     n_in_ins = sum(1 for ch in qi[30:50] if ch != "-")
     assert n_in_ins <= 4, f"Query shredded {n_in_ins}/20 residues into 1/65 low-occupancy insertion block!"
+
+
+def test_ctypes_alignment_guards_and_unaligned_views():
+    """Verify ctypes pointer helpers reject unaligned views while _ca() and public entrypoints
+    handle unaligned NumPy buffers safely with bit-exact parity."""
+    import pytest
+    from cladon.engine import _ca, _p_f32, _p_f64, _p_i64
+
+    raw = np.zeros(128, dtype=np.uint8)
+    unaligned_f64 = np.ndarray((8,), dtype=np.float64, buffer=raw[1:65])
+    unaligned_f64[:] = np.linspace(0.5, 1.0, 8)
+    assert not unaligned_f64.flags["ALIGNED"]
+
+    unaligned_f32 = np.ndarray((8,), dtype=np.float32, buffer=raw[1:33])
+    unaligned_f32[:] = 1.0
+    assert not unaligned_f32.flags["ALIGNED"]
+
+    unaligned_i64 = np.ndarray((4,), dtype=np.int64, buffer=raw[1:33])
+    unaligned_i64[:] = [0, 5, 10, 15]
+    assert not unaligned_i64.flags["ALIGNED"]
+
+    with pytest.raises(TypeError, match="aligned"):
+        _p_f64(unaligned_f64)
+    with pytest.raises(TypeError, match="aligned"):
+        _p_f32(unaligned_f32)
+    with pytest.raises(TypeError, match="aligned"):
+        _p_i64(unaligned_i64)
+
+    aligned_f64 = _ca(unaligned_f64, np.float64)
+    assert aligned_f64.flags["C_CONTIGUOUS"] and aligned_f64.flags["ALIGNED"]
+    assert np.array_equal(aligned_f64, unaligned_f64)
+
+    # End-to-end infer_tree with an unaligned col_gamma buffer matches aligned col_gamma bit-for-bit!
+    recs = [
+        ("t0", "ACGTACGTACGTACGTACGTACGT"),
+        ("t1", "ACGTACGTACGTACGTACGTACGA"),
+        ("t2", "TCGTACGTACGTACGTACGTACGT"),
+        ("t3", "TCGTACGTACGTACGTACGTACGA"),
+    ]
+    raw_cg = np.zeros(24 * 8 + 16, dtype=np.uint8)
+    cg_un = np.ndarray((24,), dtype=np.float64, buffer=raw_cg[1 : 1 + 24 * 8])
+    cg_un[:] = np.linspace(0.4, 1.0, 24)
+    assert not cg_un.flags["ALIGNED"]
+    cg_al = cg_un.copy()
+    cl = cladon.Cladon(device="cpu")
+    aln = cl.align(recs, alphabet="dna", run_null_calibration=False)
+    M = len(aln.aligned_seqs[0])
+    raw_cg = np.zeros(M * 8 + 16, dtype=np.uint8)
+    cg_un = np.ndarray((M,), dtype=np.float64, buffer=raw_cg[1 : 1 + M * 8])
+    cg_un[:] = np.linspace(0.4, 1.0, M)
+    assert not cg_un.flags["ALIGNED"]
+    cg_al = cg_un.copy()
+    aln.col_gamma = cg_al
+    t_al = cl.infer_tree(aln, alphabet="dna")
+    aln.col_gamma = cg_un
+    t_un = cl.infer_tree(aln, alphabet="dna")
+    assert t_al.loglik == t_un.loglik and t_al.newick == t_un.newick
+
+
+def test_empty_and_nonsequence_inputs_raise_value_error_and_nonzero_cli(tmp_path):
+    """Empty files, whitespace-only FASTA, non-FASTA garbage, and <3-taxon tree inputs
+    must raise ValueError and exit nonzero on the CLI instead of emitting `();`."""
+    import io, contextlib, pytest
+    from cladon.cli import main as cli_main
+
+    empty_fa = tmp_path / "empty.fa"
+    empty_fa.write_text("", encoding="utf-8")
+    ws_fa = tmp_path / "ws.fa"
+    ws_fa.write_text("   \n\t\n", encoding="utf-8")
+    garbage_fa = tmp_path / "garbage.txt"
+    garbage_fa.write_text("not a fasta file at all\n12345 67890\n", encoding="utf-8")
+    nonseq_fa = tmp_path / "nonseq.fa"
+    nonseq_fa.write_text(">a\n12345!!!\n>b\n67890???\n>c\n@@@###$$\n", encoding="utf-8")
+    one_fa = tmp_path / "one.fa"
+    one_fa.write_text(">a\nACGTACGT\n", encoding="utf-8")
+
+    cl = cladon.Cladon(device="cpu")
+    for bad in (empty_fa, ws_fa, garbage_fa, nonseq_fa):
+        with pytest.raises(ValueError):
+            cl.align(bad, alphabet="dna", run_null_calibration=False)
+        with pytest.raises(ValueError):
+            cl.infer_tree(bad, alphabet="dna")
+        out_p = tmp_path / f"{bad.stem}.nwk"
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = cli_main(["tree", str(bad), "-o", str(out_p)])
+        assert rc != 0 and not out_p.exists()
+        assert "error:" in err.getvalue().lower()
+
+    with pytest.raises(ValueError, match="at least 2"):
+        cl.infer_tree(one_fa, alphabet="dna")
+
+
+def test_long_rna_emits_400nt_local_folding_span_warning():
+    """RNA alignment with sequences > 400 nt emits one concise UserWarning noting the
+    400-nt local base-pair folding span, while <= 400-nt RNA emits no warning."""
+    import warnings
+
+    cl = cladon.Cladon(device="cpu")
+    short_rna = [("r0", "AUGC" * 50), ("r1", "AUGC" * 50)]
+    with warnings.catch_warnings(record=True) as w_short:
+        warnings.simplefilter("always")
+        cl.align(short_rna, alphabet="rna", run_null_calibration=False)
+    assert not any("400-nt" in str(x.message) for x in w_short)
+
+    long_rna = [("r0", "AUGC" * 110), ("r1", "AUGC" * 110)]
+    with warnings.catch_warnings(record=True) as w_long:
+        warnings.simplefilter("always")
+        cl.align(long_rna, alphabet="rna", run_null_calibration=False)
+    hits = [x for x in w_long if issubclass(x.category, UserWarning) and "400-nt" in str(x.message)]
+    assert len(hits) == 1 and "dna" in str(hits[0].message).lower()

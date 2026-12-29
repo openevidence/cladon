@@ -68,43 +68,47 @@ def main(argv=None) -> int:
             build_native(portable=args.portable, verbose=True)
         return 0
 
-    if args.cmd == "align":
-        cl = Cladon(device=args.device)
-        res = cl.align(args.input, alphabet=args.alphabet, run_null_calibration=not args.no_null_check, struct_3di=args.struct_3di, pbx_filter=args.pbx_filter, pbx_min_cells=args.pbx_min_cells)
-        res.to_fasta(args.output)
-        if args.stats_json:
-            with open(args.stats_json, "w") as f:
-                json.dump({"homologous": res.homologous, "homology_z": res.homology_z, "homology_p": res.homology_p, **res.stats}, f, indent=2)
-        return 0
+    try:
+        if args.cmd == "align":
+            cl = Cladon(device=args.device)
+            res = cl.align(args.input, alphabet=args.alphabet, run_null_calibration=not args.no_null_check, struct_3di=args.struct_3di, pbx_filter=args.pbx_filter, pbx_min_cells=args.pbx_min_cells)
+            res.to_fasta(args.output)
+            if args.stats_json:
+                with open(args.stats_json, "w") as f:
+                    json.dump({"homologous": res.homologous, "homology_z": res.homology_z, "homology_p": res.homology_p, **res.stats}, f, indent=2)
+            return 0
 
-    if args.cmd == "add":
-        cl = Cladon(device=args.device)
-        res = cl.add_to_alignment(args.existing, args.new_seqs, alphabet=args.alphabet)
-        res.to_fasta(args.output)
-        return 0
+        if args.cmd == "add":
+            cl = Cladon(device=args.device)
+            res = cl.add_to_alignment(args.existing, args.new_seqs, alphabet=args.alphabet)
+            res.to_fasta(args.output)
+            return 0
 
-    if args.cmd == "tree":
-        cl = Cladon(device=args.device)
-        tr = cl.infer_tree(args.input, alphabet=args.alphabet, use_indel_model=bool(getattr(args, 'indel', False) and not args.no_indel),
-                           use_c20_model=args.c20, collapse_polytomies=args.collapse_polytomies, pbx_group_by=args.pbx_group_by)
-        with open(args.output, "w") as f:
-            f.write(tr.newick + "\n")
-        if args.stats_json:
-            with open(args.stats_json, "w") as f:
-                json.dump({"loglik": tr.loglik, "c_hac": tr.c_hac, "gamma_alpha": tr.gamma_alpha, **tr.stats}, f, indent=2)
-        return 0
+        if args.cmd == "tree":
+            cl = Cladon(device=args.device)
+            tr = cl.infer_tree(args.input, alphabet=args.alphabet, use_indel_model=bool(getattr(args, 'indel', False) and not args.no_indel),
+                               use_c20_model=args.c20, collapse_polytomies=args.collapse_polytomies, pbx_group_by=args.pbx_group_by)
+            with open(args.output, "w") as f:
+                f.write(tr.newick + "\n")
+            if args.stats_json:
+                with open(args.stats_json, "w") as f:
+                    json.dump({"loglik": tr.loglik, "c_hac": tr.c_hac, "gamma_alpha": tr.gamma_alpha, **tr.stats}, f, indent=2)
+            return 0
 
-    if args.cmd == "run":
-        cl = Cladon(device=args.device)
-        msa, tr = cl.align_and_tree(args.input, alphabet=args.alphabet, struct_3di=args.struct_3di, pbx_filter=args.pbx_filter, pbx_min_cells=args.pbx_min_cells)
-        msa.to_fasta(args.aln_out)
-        with open(args.tree_out, "w") as f:
-            f.write(tr.newick + "\n")
-        if args.stats_json:
-            with open(args.stats_json, "w") as f:
-                json.dump({"msa": {"homologous": msa.homologous, "homology_z": msa.homology_z, **msa.stats},
-                           "tree": {"loglik": tr.loglik, "c_hac": tr.c_hac, "gamma_alpha": tr.gamma_alpha, **tr.stats}}, f, indent=2)
-        return 0
+        if args.cmd == "run":
+            cl = Cladon(device=args.device)
+            msa, tr = cl.align_and_tree(args.input, alphabet=args.alphabet, struct_3di=args.struct_3di, pbx_filter=args.pbx_filter, pbx_min_cells=args.pbx_min_cells)
+            msa.to_fasta(args.aln_out)
+            with open(args.tree_out, "w") as f:
+                f.write(tr.newick + "\n")
+            if args.stats_json:
+                with open(args.stats_json, "w") as f:
+                    json.dump({"msa": {"homologous": msa.homologous, "homology_z": msa.homology_z, **msa.stats},
+                               "tree": {"loglik": tr.loglik, "c_hac": tr.c_hac, "gamma_alpha": tr.gamma_alpha, **tr.stats}}, f, indent=2)
+            return 0
+    except ValueError as exc:
+        print(f"cladon: error: {exc}", file=sys.stderr)
+        return 2
 
     return 1
 

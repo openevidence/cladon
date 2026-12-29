@@ -40,8 +40,17 @@ template<int S> int check_alphabet() {
     cladon::PhyloMLEngine eng; eng.setup_patterns(N, M, S, mix.data(), nullptr);
     cladon::pathml::Data<S> d_gap(N, M, gap.data()), d_mix(N, M, mix.data());
     if (d_gap.p != eng.P || d_mix.p != eng.P) return 1;
-    if (d_gap.weight != d_mix.weight || d_gap.obs != d_mix.obs) return 2;
-    for (uint8_t v : d_mix.obs) if (v > (uint8_t)S) return 3;
+    if (d_gap.weight != d_mix.weight) return 2;
+    // Reducing a positive pattern weight changes the number of logical
+    // sites, never the distance between the physical rows of the input.
+    --d_mix.weight.front(); --d_mix.m;
+    for (int u = 0; u < N; ++u)
+        for (int c = 0; c < d_mix.p; ++c) {
+            const auto v = d_mix.code(u, c);
+            if (v > (uint8_t)S || v != d_gap.code(u, c)) return 3;
+            if (v != gap[(size_t)u * M + d_mix.rep[c]]) return 5;
+        }
+    ++d_mix.weight.front(); ++d_mix.m;
     cladon::UnrootedTree T = cladon::build_fitch_mp_tree(N, M, S, gap.data());
     cladon::CTMCEigen eig; std::vector<double> pi(S, 1.0 / S), R((size_t)S * S, 1.0);
     for (int i = 0; i < S; ++i) R[(size_t)i * S + i] = 0.0;

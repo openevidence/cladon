@@ -10,6 +10,7 @@ import threading
 import platform
 import time
 import warnings
+import warnings
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
@@ -202,51 +203,56 @@ def _ensure_fallback_encoder(lib: ctypes.CDLL) -> None:
         _FALLBACK_LOADED = True
 
 
+def _ca(arr, dtype=None) -> np.ndarray:
+    """Return a C-contiguous, naturally aligned NumPy array safe for ctypes handoff."""
+    return np.require(arr, dtype=dtype, requirements=["C", "A"])
+
+
 def _p_f32(arr: Optional[np.ndarray]):
     if arr is None:
         return ctypes.POINTER(ctypes.c_float)()
-    if arr.dtype != np.float32 or not arr.flags["C_CONTIGUOUS"]:
-        raise TypeError("Expected C-contiguous float32 array")
+    if arr.dtype != np.float32 or not (arr.flags["C_CONTIGUOUS"] and arr.flags["ALIGNED"]):
+        raise TypeError("Expected C-contiguous aligned float32 array")
     return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
 
 
 def _p_f64(arr: Optional[np.ndarray]):
     if arr is None:
         return ctypes.POINTER(ctypes.c_double)()
-    if arr.dtype != np.float64 or not arr.flags["C_CONTIGUOUS"]:
-        raise TypeError("Expected C-contiguous float64 array")
+    if arr.dtype != np.float64 or not (arr.flags["C_CONTIGUOUS"] and arr.flags["ALIGNED"]):
+        raise TypeError("Expected C-contiguous aligned float64 array")
     return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
 
 
 def _p_i32(arr: Optional[np.ndarray]):
     if arr is None:
         return ctypes.POINTER(ctypes.c_int32)()
-    if arr.dtype != np.int32 or not arr.flags["C_CONTIGUOUS"]:
-        raise TypeError("Expected C-contiguous int32 array")
+    if arr.dtype != np.int32 or not (arr.flags["C_CONTIGUOUS"] and arr.flags["ALIGNED"]):
+        raise TypeError("Expected C-contiguous aligned int32 array")
     return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
 
 
 def _p_i64(arr: Optional[np.ndarray]):
     if arr is None:
         return ctypes.POINTER(ctypes.c_int64)()
-    if arr.dtype != np.int64 or not arr.flags["C_CONTIGUOUS"]:
-        raise TypeError("Expected C-contiguous int64 array")
+    if arr.dtype != np.int64 or not (arr.flags["C_CONTIGUOUS"] and arr.flags["ALIGNED"]):
+        raise TypeError("Expected C-contiguous aligned int64 array")
     return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
 
 
 def _p_u8(arr: Optional[np.ndarray]):
     if arr is None:
         return ctypes.POINTER(ctypes.c_uint8)()
-    if arr.dtype != np.uint8 or not arr.flags["C_CONTIGUOUS"]:
-        raise TypeError("Expected C-contiguous uint8 array")
+    if arr.dtype != np.uint8 or not (arr.flags["C_CONTIGUOUS"] and arr.flags["ALIGNED"]):
+        raise TypeError("Expected C-contiguous aligned uint8 array")
     return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
 
 
 def _p_u16(arr: Optional[np.ndarray]):
     if arr is None:
         return ctypes.POINTER(ctypes.c_uint16)()
-    if arr.dtype != np.uint16 or not arr.flags["C_CONTIGUOUS"]:
-        raise TypeError("Expected C-contiguous uint16 array")
+    if arr.dtype != np.uint16 or not (arr.flags["C_CONTIGUOUS"] and arr.flags["ALIGNED"]):
+        raise TypeError("Expected C-contiguous aligned uint16 array")
     return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16))
 
 
@@ -404,7 +410,7 @@ def _column_patterns(aln: np.ndarray, lib) -> Tuple[np.ndarray, np.ndarray]:
     p = lib.cladon_column_classes(n, m, _p_u8(aln), _p_i32(index), _p_i32(count))
     if not 0 < p <= m or int(count[:p].sum(dtype=np.int64)) != m:
         raise RuntimeError("Unable to index alignment columns")
-    table = aln if p == m else np.ascontiguousarray(aln[:, index[:p]])
+    table = aln if p == m else _ca(aln[:, index[:p]])
     return table, count[:p].copy()
 
 
@@ -524,13 +530,13 @@ class Cladon:
             res = encode_proteins_esm35(offsets, aa_flat, device=self.device)
             if res is not None:
                 q3, h, qp, mmap_path = res
-                q3_c = np.ascontiguousarray(q3, dtype=np.float32)
-                qp_c = np.ascontiguousarray(qp, dtype=np.float32)
+                q3_c = _ca(q3, dtype=np.float32)
+                qp_c = _ca(qp, dtype=np.float32)
                 if h.dtype == np.float16:
                     # Keep memory-mapped FP16 view directly (zero RAM copy!)
                     h_u16 = h.view(np.uint16)
                     return q3_c, None, h_u16, qp_c, "cladon_esm35", mmap_path
-                return q3_c, np.ascontiguousarray(h, dtype=np.float32), None, qp_c, "cladon_esm35", None
+                return q3_c, _ca(h, dtype=np.float32), None, qp_c, "cladon_esm35", None
             if not self._warned_fallback:
                 warnings.warn(
                     "CLADON-ESM35 encoder unavailable (install PyTorch or provide cladon_esm35.pt); "
@@ -609,8 +615,8 @@ class Cladon:
             u_list = [testable[2 * i] for i in range(k_pairs)]
             v_list = [testable[2 * i + 1] for i in range(k_pairs)]
 
-        u_arr = np.ascontiguousarray(u_list, dtype=np.int32)
-        v_arr = np.ascontiguousarray(v_list, dtype=np.int32)
+        u_arr = _ca(u_list, dtype=np.int32)
+        v_arr = _ca(v_list, dtype=np.int32)
         r_sc = np.zeros(len(u_list), dtype=np.float32)
         n_sc = np.zeros(len(u_list), dtype=np.float32)
         stats4 = np.zeros(4, dtype=np.float64)
@@ -696,6 +702,12 @@ class Cladon:
         t0 = time.perf_counter()
         if isinstance(records, (str, os.PathLike)):
             records = parse_fasta(records)
+        else:
+            records = list(records)
+        if len(records) == 0:
+            raise ValueError("No FASTA sequences found in input (expected >= 1 non-empty sequence).")
+        if not any(ch.isalpha() for _, s in records for ch in s):
+            raise ValueError("Input contains no valid nucleotide or amino-acid sequence characters.")
         if pbx_filter is not None:
             records = select_expressed_from_pbx(records, pbx_filter, min_cells=int(pbx_min_cells))
             if len(records) < 2:
@@ -760,6 +772,16 @@ class Cladon:
             )
 
         ds = canonicalize_sequences(records, alphabet=alphabet)
+        if ds.alphabet == "rna":
+            max_rna_len = max((len(s) for s in ds.unique_seqs), default=0)
+            if max_rna_len > 400:
+                warnings.warn(
+                    f"RNA input contains sequences up to {max_rna_len} nt; secondary-structure base-pair "
+                    "folding uses a 400-nt local span (pass alphabet='dna' or --alphabet dna to skip "
+                    "secondary-structure modeling when faster nucleotide alignment is preferred).",
+                    UserWarning,
+                    stacklevel=2,
+                )
         N = len(ds.unique_seqs)
         is_prot = (ds.alphabet == "protein")
         A_dim = 20 if is_prot else 4
@@ -794,20 +816,20 @@ class Cladon:
                                 q3[st:en] = q3_ov[st:en]
                                 used_direct_3di += 1
 
-                pi_seq = np.ascontiguousarray(self.ctmc["pi_lg"], dtype=np.float64)
-                ev_seq = np.ascontiguousarray(self.ctmc["ev_lg"], dtype=np.float64)
-                U_seq  = np.ascontiguousarray(self.ctmc["U_lg"], dtype=np.float64)
-                Uinv_seq = np.ascontiguousarray(self.ctmc["Uinv_lg"], dtype=np.float64)
-                pi_3di = np.ascontiguousarray(self.ctmc["pi_3di"], dtype=np.float64)
-                ev_3di = np.ascontiguousarray(self.ctmc["ev_3di"], dtype=np.float64)
-                U_3di  = np.ascontiguousarray(self.ctmc["U_3di"], dtype=np.float64)
-                Uinv_3di = np.ascontiguousarray(self.ctmc["Uinv_3di"], dtype=np.float64)
+                pi_seq = _ca(self.ctmc["pi_lg"], dtype=np.float64)
+                ev_seq = _ca(self.ctmc["ev_lg"], dtype=np.float64)
+                U_seq  = _ca(self.ctmc["U_lg"], dtype=np.float64)
+                Uinv_seq = _ca(self.ctmc["Uinv_lg"], dtype=np.float64)
+                pi_3di = _ca(self.ctmc["pi_3di"], dtype=np.float64)
+                ev_3di = _ca(self.ctmc["ev_3di"], dtype=np.float64)
+                U_3di  = _ca(self.ctmc["U_3di"], dtype=np.float64)
+                Uinv_3di = _ca(self.ctmc["Uinv_3di"], dtype=np.float64)
             else:
                 pi_seq, ev_seq, U_seq, Uinv_seq = build_reversible_dna_gtr(None, aa_flat)
                 pi_3di = ev_3di = U_3di = Uinv_3di = None
 
             z_for_sketch = zp_f32 if zp_f32 is not None else (zp_f16.view(np.float16) if zp_f16 is not None else None)
-            sketches = np.ascontiguousarray(_build_multiscale_sketches(N, offsets, aa_flat, q3, z_for_sketch, ds.alphabet), dtype=np.float32)
+            sketches = _ca(_build_multiscale_sketches(N, offsets, aa_flat, q3, z_for_sketch, ds.alphabet), dtype=np.float32)
             D_emb = int(zp_f32.shape[1]) if zp_f32 is not None else (int(zp_f16.shape[1]) if zp_f16 is not None else 0)
             tot_res = int(offsets[-1])
             use_gpu_msa = 0
@@ -1189,12 +1211,17 @@ class Cladon:
         names_raw = [r[0] for r in records]
         seqs_raw  = [s if s.isupper() else s.upper() for _, s in records]
         del records
-        if len(seqs_raw) > 0:
-            lens_set = {len(s) for s in seqs_raw}
-            if len(lens_set) != 1:
-                raise ValueError(
-                    f"Input sequences to infer_tree() must be aligned to equal length (found lengths {sorted(lens_set)[:5]}); run align() first."
-                )
+        if len(seqs_raw) == 0:
+            raise ValueError("No sequences found in input (expected >= 2 aligned sequences for tree inference).")
+        if len(seqs_raw) < 2:
+            raise ValueError(f"Tree inference requires at least 2 aligned sequences (got {len(seqs_raw)}).")
+        lens_set = {len(s) for s in seqs_raw}
+        if len(lens_set) != 1:
+            raise ValueError(
+                f"Input sequences to infer_tree() must be aligned to equal length (found lengths {sorted(lens_set)[:5]}); run align() first."
+            )
+        if seqs_raw[0] and not any(ch.isalpha() or ch in "-." for s in seqs_raw for ch in s):
+            raise ValueError("Input alignment contains no valid nucleotide or amino-acid sequence characters.")
 
         if alphabet == "auto":
             alphabet = detect_alphabet(seqs_raw)
@@ -1241,24 +1268,24 @@ class Cladon:
         if is_prot:
             cands = get_protein_model_candidates(self.ctmc, table, weights=weights)
             cand_names = [c[0] for c in cands]
-            cand_extra = np.ascontiguousarray([c[1] for c in cands], dtype=np.int32)
-            cand_pi    = np.ascontiguousarray(np.vstack([c[2] for c in cands]), dtype=np.float64)
-            cand_ev    = np.ascontiguousarray(np.vstack([c[3] for c in cands]), dtype=np.float64)
-            cand_U     = np.ascontiguousarray(np.vstack([c[4].ravel() for c in cands]), dtype=np.float64)
-            cand_Uinv  = np.ascontiguousarray(np.vstack([c[5].ravel() for c in cands]), dtype=np.float64)
+            cand_extra = _ca([c[1] for c in cands], dtype=np.int32)
+            cand_pi    = _ca(np.vstack([c[2] for c in cands]), dtype=np.float64)
+            cand_ev    = _ca(np.vstack([c[3] for c in cands]), dtype=np.float64)
+            cand_U     = _ca(np.vstack([c[4].ravel() for c in cands]), dtype=np.float64)
+            cand_Uinv  = _ca(np.vstack([c[5].ravel() for c in cands]), dtype=np.float64)
             pi_init, ev_init, U_init, Uinv_init = cands[0][2], cands[0][3], cands[0][4], cands[0][5]
-            c20_pi = np.ascontiguousarray(self.ctmc["c20_pi"], dtype=np.float64)
-            c20_ev = np.ascontiguousarray(self.ctmc["c20_ev"], dtype=np.float64)
-            c20_U  = np.ascontiguousarray(self.ctmc["c20_U"], dtype=np.float64)
-            c20_Uinv = np.ascontiguousarray(self.ctmc["c20_Uinv"], dtype=np.float64)
+            c20_pi = _ca(self.ctmc["c20_pi"], dtype=np.float64)
+            c20_ev = _ca(self.ctmc["c20_ev"], dtype=np.float64)
+            c20_U  = _ca(self.ctmc["c20_U"], dtype=np.float64)
+            c20_Uinv = _ca(self.ctmc["c20_Uinv"], dtype=np.float64)
         else:
             pi_d, ev_d, U_d, Uinv_d = build_reversible_dna_gtr(table, weights=weights)
             cand_names = ["GTR"]
-            cand_extra = np.ascontiguousarray([0], dtype=np.int32)
-            cand_pi    = np.ascontiguousarray(pi_d[None, :], dtype=np.float64)
-            cand_ev    = np.ascontiguousarray(ev_d[None, :], dtype=np.float64)
-            cand_U     = np.ascontiguousarray(U_d.ravel()[None, :], dtype=np.float64)
-            cand_Uinv  = np.ascontiguousarray(Uinv_d.ravel()[None, :], dtype=np.float64)
+            cand_extra = _ca([0], dtype=np.int32)
+            cand_pi    = _ca(pi_d[None, :], dtype=np.float64)
+            cand_ev    = _ca(ev_d[None, :], dtype=np.float64)
+            cand_U     = _ca(U_d.ravel()[None, :], dtype=np.float64)
+            cand_Uinv  = _ca(Uinv_d.ravel()[None, :], dtype=np.float64)
             pi_init, ev_init, U_init, Uinv_init = pi_d, ev_d, U_d, Uinv_d
             c20_pi = c20_ev = c20_U = c20_Uinv = None
 
@@ -1281,7 +1308,7 @@ class Cladon:
                         if st + r < len(q3):
                             col_q3[c] += q3[st + r]
                         r += 1
-            col_struct_cls = np.ascontiguousarray(np.argmax(col_q3, axis=1), dtype=np.int32)
+            col_struct_cls = _ca(np.argmax(col_q3, axis=1), dtype=np.int32)
             del canon_seqs, ug_seqs, flat, q3, col_q3
 
         # At this point the encoded alignment suffices, even for a CPU retry.
@@ -1290,13 +1317,13 @@ class Cladon:
 
         dist_init = None   # only two taxa and the optional models start from distances
         if M > 0 and (N == 2 or (N <= 512 and (use_indel_model or use_c20_model))):
-            dist_init = np.ascontiguousarray(
+            dist_init = _ca(
                 compute_ml_distance_matrix(aln_u8, S_dim, pi_init, ev_init, U_init, Uinv_init), dtype=np.float64
             )
 
         cg = None
         if col_gamma is not None and len(col_gamma) == M:
-            cg = np.ascontiguousarray(np.clip(col_gamma, 0.1, 1.0), dtype=np.float64)
+            cg = _ca(np.clip(col_gamma, 0.1, 1.0), dtype=np.float64)
 
         c_names = (ctypes.c_char_p * N)(*[nm.encode("utf-8") for nm in canon_names])
         tree_args = (

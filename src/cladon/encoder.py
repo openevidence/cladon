@@ -11,6 +11,11 @@ import warnings
 from typing import Optional, Tuple
 import numpy as np
 
+
+def _ca(arr, dtype=None) -> np.ndarray:
+    """Return a C-contiguous, naturally aligned NumPy array safe for ctypes handoff."""
+    return np.require(arr, dtype=dtype, requirements=["C", "A"])
+
 # Exact ESM2 vocabulary token IDs for alphabetical AA (A=0..Y=19, X=20)
 AA_TO_ESM_NP = np.array([5, 23, 13, 9, 18, 6, 21, 12, 15, 4, 20, 17, 14, 16, 10, 8, 11, 7, 22, 19, 24], dtype=np.int64)
 
@@ -358,9 +363,9 @@ def _load_pt_zip_tensors_no_torch(wpath: str) -> dict:
             elif shape and tuple(stride) != exp_stride:
                 byte_strides = tuple(st * base.itemsize for st in stride)
                 view = np.lib.stride_tricks.as_strided(base[off:], shape=shape, strides=byte_strides)
-                out[k] = np.ascontiguousarray(view)
+                out[k] = _ca(view)
             else:
-                out[k] = np.ascontiguousarray(base[off : off + numel].reshape(shape))
+                out[k] = _ca(base[off : off + numel].reshape(shape))
         return out
 
 
@@ -377,13 +382,13 @@ def _extract_esm35_blobs_no_torch(wpath: str) -> Tuple[np.ndarray, np.ndarray]:
     sd = _load_pt_zip_tensors_no_torch(wpath)
 
     def _f32(key: str, n_el: int) -> np.ndarray:
-        a = np.ascontiguousarray(sd[key], dtype=np.float32).ravel()
+        a = _ca(sd[key], dtype=np.float32).ravel()
         if a.size != n_el:
             raise ValueError(f"Weight {key} size {a.size} != {n_el}")
         return a
 
     def _u16_f16(arr: np.ndarray, n_el: int) -> np.ndarray:
-        a16 = np.ascontiguousarray(arr, dtype=np.float16).view(np.uint16).ravel()
+        a16 = _ca(arr, dtype=np.float16).view(np.uint16).ravel()
         if a16.size != n_el:
             raise ValueError(f"Weight size {a16.size} != {n_el}")
         return a16
@@ -406,7 +411,7 @@ def _extract_esm35_blobs_no_torch(wpath: str) -> Tuple[np.ndarray, np.ndarray]:
         f32_parts.extend([
             _f32(pfx + "attention.LayerNorm.weight", 480),
             _f32(pfx + "attention.LayerNorm.bias", 480),
-            np.ascontiguousarray(qkv_b, dtype=np.float32).ravel(),
+            _ca(qkv_b, dtype=np.float32).ravel(),
             _f32(pfx + "attention.output.dense.bias", 480),
             _f32(pfx + "LayerNorm.weight", 480),
             _f32(pfx + "LayerNorm.bias", 480),
@@ -435,7 +440,7 @@ def _extract_esm35_blobs_no_torch(wpath: str) -> Tuple[np.ndarray, np.ndarray]:
     ])
     del sd
     gc.collect()
-    return np.ascontiguousarray(np.concatenate(f32_parts), dtype=np.float32), np.ascontiguousarray(np.concatenate(f16_parts), dtype=np.uint16)
+    return _ca(np.concatenate(f32_parts), dtype=np.float32), _ca(np.concatenate(f16_parts), dtype=np.uint16)
 
 
 def _ensure_cuda_esm35(wpath: str, fb_path: str) -> bool:
@@ -498,8 +503,8 @@ def encode_proteins_esm35_cuda(
             None,
         )
 
-    offs_c = np.ascontiguousarray(offsets, dtype=np.int64)
-    aa_c   = np.ascontiguousarray(aa_flat, dtype=np.uint8)
+    offs_c = _ca(offsets, dtype=np.int64)
+    aa_c   = _ca(aa_flat, dtype=np.uint8)
     use_mmap_fp16 = (tot > 500_000)
     mmap_path: Optional[str] = None
     q3_out = np.empty((tot, 20), dtype=np.float32)
@@ -515,7 +520,9 @@ def encode_proteins_esm35_cuda(
             os.close(fd)
             h_out = np.memmap(mmap_path, dtype=np.float16, mode="w+", shape=(tot, 480))
             h_f32_ptr = c_f32_p()
-            h_f16_ptr = h_out.view(np.uint16).ctypes.data_as(c_u16_p)
+            h_u16_view = h_out.view(np.uint16)
+            assert h_u16_view.flags['C_CONTIGUOUS'] and h_u16_view.flags['ALIGNED']
+            h_f16_ptr = h_u16_view.ctypes.data_as(c_u16_p)
         else:
             h_out = np.empty((tot, 480), dtype=np.float32)
             h_f32_ptr = h_out.ctypes.data_as(c_f32_p)
@@ -571,13 +578,13 @@ def _ensure_cpp_esm35_locked(wpath: str) -> bool:
     sd = _load_pt_zip_tensors_no_torch(wpath)
 
     def _f32(key: str, n_el: int) -> np.ndarray:
-        a = np.ascontiguousarray(sd[key], dtype=np.float32).ravel()
+        a = _ca(sd[key], dtype=np.float32).ravel()
         if a.size != n_el:
             raise ValueError(f"Weight {key} size {a.size} != {n_el}")
         return a
 
     def _u16_f16(arr: np.ndarray, n_el: int) -> np.ndarray:
-        a16 = np.ascontiguousarray(arr, dtype=np.float16).view(np.uint16).ravel()
+        a16 = _ca(arr, dtype=np.float16).view(np.uint16).ravel()
         if a16.size != n_el:
             raise ValueError(f"Matrix size {a16.size} != {n_el}")
         return a16
@@ -604,7 +611,7 @@ def _ensure_cpp_esm35_locked(wpath: str) -> bool:
         f32_parts.extend([
             _f32(pfx + "attention.LayerNorm.weight", 480),
             _f32(pfx + "attention.LayerNorm.bias", 480),
-            np.ascontiguousarray(qkv_b, dtype=np.float32).ravel(),
+            _ca(qkv_b, dtype=np.float32).ravel(),
             _f32(pfx + "attention.output.dense.bias", 480),
             _f32(pfx + "LayerNorm.weight", 480),
             _f32(pfx + "LayerNorm.bias", 480),
@@ -634,8 +641,8 @@ def _ensure_cpp_esm35_locked(wpath: str) -> bool:
     ])
 
     del sd
-    f32_blob = np.ascontiguousarray(np.concatenate(f32_parts), dtype=np.float32)
-    f16_blob = np.ascontiguousarray(np.concatenate(f16_parts), dtype=np.uint16)
+    f32_blob = _ca(np.concatenate(f32_parts), dtype=np.float32)
+    f16_blob = _ca(np.concatenate(f16_parts), dtype=np.uint16)
     del f32_parts, f16_parts
 
     rc = int(lib.cladon_esm35_init(
@@ -683,8 +690,8 @@ def encode_proteins_esm35_cpp(
             None,
         )
 
-    offs_c = np.ascontiguousarray(offsets, dtype=np.int64)
-    aa_c   = np.ascontiguousarray(aa_flat, dtype=np.uint8)
+    offs_c = _ca(offsets, dtype=np.int64)
+    aa_c   = _ca(aa_flat, dtype=np.uint8)
     use_mmap_fp16 = (tot > 500_000)
     mmap_path: Optional[str] = None
     q3_out = np.empty((tot, 20), dtype=np.float32)
@@ -700,7 +707,9 @@ def encode_proteins_esm35_cpp(
             os.close(fd)
             h_out = np.memmap(mmap_path, dtype=np.float16, mode="w+", shape=(tot, 480))
             h_f32_ptr = c_f32_p()
-            h_f16_ptr = h_out.view(np.uint16).ctypes.data_as(c_u16_p)
+            h_u16_view = h_out.view(np.uint16)
+            assert h_u16_view.flags['C_CONTIGUOUS'] and h_u16_view.flags['ALIGNED']
+            h_f16_ptr = h_u16_view.ctypes.data_as(c_u16_p)
         else:
             h_out = np.empty((tot, 480), dtype=np.float32)
             h_f32_ptr = h_out.ctypes.data_as(c_f32_p)

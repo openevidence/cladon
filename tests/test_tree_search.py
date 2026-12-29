@@ -478,6 +478,141 @@ int main() {
 """)
 
 
+def test_whole_tree_length_can_exceed_the_per_branch_range_cpp():
+    """Every four successive tips on this ladder cost three changes per column."""
+    out = _run_cpp(SETUP + r"""
+int main() {
+    using F = Fitch<4>;
+    constexpr int n = 8192, copies = 1 << 19;
+    Tree t;
+    t.init_star_or_empty(n);
+    t.edges.push_back({0, n, 0.1, 0.0});
+    t.edges.push_back({1, n, 0.1, 0.0});
+    for (int i = 2; i < n - 1; ++i) {
+        const int v = n + i - 1;
+        t.edges.push_back({v - 1, v, 0.1, 0.0});
+        t.edges.push_back({i, v, 0.1, 0.0});
+    }
+    t.edges.push_back({n - 1, 2 * n - 3, 0.1, 0.0});
+    t.rebuild_adj();
+    std::vector<uint8_t> raw(n);
+    for (int i = 0; i < n; ++i) raw[i] = i % 4;
+    Data<4> data(n, 1, raw.data());
+    F f(data);
+    f.refresh(t);
+    std::printf("%lld\n", (long long)f.length());
+
+    // All columns are identical. Share their expanded messages by state
+    // set so the native length reduction needs no multi-gigabyte matrix.
+    f.width = copies / F::Sets::SITES;
+    std::array<std::vector<F::Word>, 16> rows;
+    for (auto& d : f.msg) {
+        F::Word block{};
+        unsigned key = 0;
+        for (int s = 0; s < 4; ++s) if ((*d)[s].v[0] & 1) {
+            key |= 1u << s;
+            for (auto& bits : block[s].v) bits = ~uint64_t(0);
+        }
+        if (rows[key].empty()) rows[key].assign(f.width, block);
+        d = rows[key].data();
+    }
+    std::printf("%lld\n", (long long)f.length());
+}
+""")
+    single, repeated = map(int, out)
+    assert single == 8192 * 3 // 4
+    assert repeated == single * (1 << 19)
+
+
+def test_protein_parsimony_storage_is_lossless_cpp():
+    """Insertion and both edge directions are independent of the storage budget."""
+    _run_cpp(SETUP + r"""
+#include <cassert>
+int main() {
+    using F = Fitch<20>;
+    using Word = F::Word;
+    std::mt19937_64 rng(141);
+    for (int n : {3, 7, 73}) for (int m : {1, 23, 24, 25, 409}) {
+        auto raw = evolve(rng, n, m, 20, 17);
+        for (auto& x : raw) if (rng() % 4 == 0) x = 255;
+        const Data<20> data(n, m, raw.data());
+        TreeSearch<20> s(data);
+        const Tree before = s.grow();
+        auto& f = s.fitch;
+        f.release(); f.cache = 0; f.arrange(nullptr);
+        s.begin_survey();
+        const Tree after = s.grow();
+        assert(before.edges.size() == after.edges.size());
+        for (size_t i = 0; i < before.edges.size(); ++i) {
+            assert(before.edges[i].u == after.edges[i].u);
+            assert(before.edges[i].v == after.edges[i].v);
+        }
+        F dense(data);
+        dense.refresh(before); f.refresh(after);
+        assert(f.compact() && f.length() == dense.length());
+        dense.survey(); f.survey();
+        const size_t bytes = f.width * sizeof(Word);
+        std::vector<Word> tmp(f.width);
+        for (int d = 0; d < 2 * f.g.E; ++d)
+            assert(!std::memcmp(f.incoming(d, tmp.data()), dense.msg[d], bytes));
+        for (size_t k = 0; k < f.regions.size(); ++k)
+            assert(!std::memcmp(f.envelope(k), dense.at(k, 0), bytes));
+        const auto released = f.fixed_rows.bytes() + f.scratch.bytes.room + f.terminal.room * sizeof(F::Codes);
+        s.end_survey();
+        assert(f.release() == released - std::min(released, s.engine.tips.capacity()));
+        assert(!f.release());
+    }
+    // Changes in a lane may include several states at once, not only
+    // singletons or exchanges of two states.
+    F::Ribbon tape;
+    tape.init(1, 1, 1);
+    Word a{}, b{}, out{};
+    for (int j = 0; j < 8; ++j) {
+        a.v[j] = F::Sets::ONES;
+        b.v[j] = a.v[j] | ((uint64_t{1} << (j + 1)) - 1);
+    }
+    tape.write_core(0, &a); tape.write(0, &b, &a, 0);
+    assert(!std::memcmp(&b, tape.read(0, &out), sizeof(Word)));
+}
+""")
+
+
+def test_reusing_a_likelihood_engine_drops_an_undersized_bank_cpp():
+    """A tree evaluated from locators must not read the preceding tree's matrices."""
+    _run_cpp(SETUP + r"""
+#include <cassert>
+int main() {
+    using E = TreeEngine<20>;
+    auto tree = [](int n) {
+        Tree t; t.init_star_or_empty(n);
+        for (int i = 0; i < 3; ++i) t.edges.push_back({i, n, 0.5, 0.0});
+        for (int i = 3; i < n; ++i) {
+            const int parent = t.edges[i - 3].v, x = n + i - 2;
+            t.edges[i - 3].v = x;
+            t.edges.push_back({x, parent, 0.5, 0.0});
+            t.edges.push_back({x, i, 0.5, 0.0});
+        }
+        t.rebuild_adj();
+        return t;
+    };
+    const uint8_t three[] = {0, 1, 2};
+    const Data<20> small(3, 1, three);
+    const size_t limit = E(small).reusable() / (RATES * E::M);
+    const int n = (int)((limit + 3) / 2 + 1);
+    std::vector<uint8_t> raw(n);
+    for (int i = 0; i < n; ++i) raw[i] = i % 20;
+    const Data<20> data(n, 1, raw.data());
+    const auto model = even<20>(0.8);
+    const Tree large = tree(n);
+    E reused(data), fresh(data);
+    reused.set(tree(3), model);
+    assert(reused.P.get());
+    reused.set(large, model); fresh.set(large, model);
+    assert(!reused.P.get() && reused.posterior() == fresh.posterior());
+}
+""")
+
+
 def test_skipping_parts_of_the_tree_loses_no_candidate_cpp():
     """The parsimony scan passes over parts of the tree that cannot hold a useful target. Looking everywhere instead gives the same trees."""
     cpp = SETUP + r"""
@@ -830,7 +965,7 @@ def test_parsimony_and_tree_engine_compile_no_omp_werror():
     """Verify parsimony and tree-engine headers compile cleanly under -Wall -Wextra -Werror without -fopenmp."""
     import subprocess, tempfile
     from pathlib import Path
-    nat = Path(__file__).resolve().parents[1] / "src" / "cladon" / "_native"
+    nat = Path(cladon.__file__).resolve().parent / "_native"
     with tempfile.TemporaryDirectory() as td:
         src = Path(td) / "check_noomp.cpp"
         src.write_text('#include "cladon_tree_search.hpp"\nint main() { return 0; }\n', encoding="utf-8")
@@ -890,8 +1025,9 @@ using namespace cladon::pathml;
 // rival ties the fitted tree on every other branch, including the last tile.
 static int passes = 0;
 static std::vector<int> fits, scores;
-template<> void TreeEngine<4>::slopes_at_zero(const vector<int>& edges, float* row) {
+template<> void TreeEngine<4>::slopes_at_zero(const vector<int>& edges, float* row, int, const Receiver& emit) {
     std::fill_n(row, edges.size(), 1.0f);
+    if (emit) emit(0, 1);
 }
 template<> void TreeEngine<4>::run(Pass& a, Pass& b) {
     ++passes;
@@ -900,12 +1036,13 @@ template<> void TreeEngine<4>::run(Pass& a, Pass& b) {
         for (int i : p->swap) ++fits[2 * swap[i].e + swap[i].which];
     }
 }
-template<> void TreeEngine<4>::sites(const Pass& p, float* row) {
+template<> void TreeEngine<4>::sites(const Pass& p, float* row, int, const Receiver& emit) {
     for (int i : p.swap) {
         const auto& s = swap[i];
         ++scores[2 * s.e + s.which];
         *row++ = s.which && (s.e % 2) ? 0.0f : -1.0f;
     }
+    if (emit) emit(0, 1);
 }
 int main() {
     const int n = 4 + Resampling::GROUP / (2 * Resampling::WIDTH);
@@ -1067,3 +1204,111 @@ def test_file_inference_releases_parsed_sequences(tmp_path, monkeypatch):
     assert actual.newick == expected.newick and actual.loglik == expected.loglik
     assert len(refs) == len(records)
     assert live == [0]
+
+
+def test_two_observed_residues_share_the_unobserved_alphabet_cpp():
+    """Store both directions and every union for the price of three bits per position per set."""
+    used, allowed = map(int, _run_cpp(SETUP + r"""
+#include <cassert>
+int main() {
+    using F = Fitch<20>;
+    // Three possible bits: the two observed residues, and the remaining
+    // states which occur together in a missing observation. Include one
+    // partially filled word, every physical residue and repeated patterns.
+    const int n = 24, capacity = 8 * (64 / 3), m = 2 * capacity + 1;
+    std::vector<uint8_t> raw(n * m);
+    for (int i = 0; i < n; ++i) for (int c = 0; c < m; ++c) {
+        const int r = (i + 3 * c) % 11;
+        raw[i * m + c] = r == 0 ? 255 : (c + (r <= 5 ? 0 : 7)) % 20;
+    }
+    const Data<20> data(n, m, raw.data());
+    const Tree t = TreeSearch<20>(data).grow();
+    F dense(data), small(data, nullptr, 0);
+    dense.refresh(t); small.refresh(t);
+    dense.survey(); small.survey();
+    assert((int)small.informative.size() == m);
+    assert(small.length() == dense.length());
+    for (int e = 0; e < dense.g.E; ++e)
+        assert((bool)small.changed[e] == (F::conflicts(dense.msg[2*e], dense.msg[2*e+1], dense.width) != 0));
+    const size_t words = (m + capacity - 1) / capacity;
+    const size_t payload = (n + 4 * (n - 2)) * words * sizeof(F::Word);
+    std::printf("%zu %zu\n", small.release(), payload);
+}
+""")[0].split())
+    assert 0 < used <= allowed
+
+
+def test_windowed_pattern_sums_match_all_at_once_cpp():
+    """Splitting site rows between any two patterns must preserve the floating-point sum for every draw."""
+    _run_cpp(r"""
+#include <cassert>
+#include "cladon_branch_support.hpp"
+using namespace cladon::pathml;
+int main() {
+    const int rows = 3, cols = Resampling::WINDOW + 1;
+    vector<int> w(cols);
+    vector<float> table(rows * cols);
+    for (int i = 0; i < cols; ++i) w[i] = i % 127 == 0 ? 270 : i % 4;
+    for (int j = 0; j < rows * cols; ++j)
+        table[j] = std::ldexp((float)((j * 9349u) % 457u) - 213.f, j % 19 - 3);
+    Resampling all(w), partial(w);
+    AlignedArray<float> ref, sum;
+    all.sum(table.data(), rows, ref);
+    int start = 0;
+    for (int end : {1, 17, cols / 2, cols - 2, cols}) {
+        const int width = end - start;
+        vector<float> tile(rows * width);
+        for (int i = 0; i < rows; ++i)
+            std::copy_n(table.data() + i * cols + start, width, tile.data() + i * width);
+        partial.append(tile.data(), rows, sum, start, width);
+        start = end;
+    }
+    assert(!std::memcmp(ref.get(), sum.get(), rows * Resampling::WIDTH * sizeof(float)));
+}
+""")
+
+
+def test_reusing_a_likelihood_engine_clears_tip_slope_when_budget_exceeded_cpp():
+    """Reusing a TreeEngine across a multi-block small tree (allocating tip_slope) and a larger
+    tree where P fits in reusable() but P + tip_slope does not must clear tip_slope."""
+    _run_cpp(SETUP + r"""
+#include <cassert>
+int main() {
+    using E = TreeEngine<20>;
+    auto tree = [](int n) {
+        Tree t; t.init_star_or_empty(n);
+        for (int i = 0; i < 3; ++i) t.edges.push_back({i, n, 0.5, 0.0});
+        for (int i = 3; i < n; ++i) {
+            const int parent = t.edges[i - 3].v, x = n + i - 2;
+            t.edges[i - 3].v = x;
+            t.edges.push_back({x, parent, 0.5, 0.0});
+            t.edges.push_back({x, i, 0.5, 0.0});
+        }
+        t.rebuild_adj();
+        return t;
+    };
+    const uint8_t three[] = {0, 1, 2};
+    const Data<20> tiny(3, 1, three);
+    const size_t limit = E(tiny).reusable() / (RATES * E::M);
+    // Pick n so that E = 2n-3 <= limit < E + n = 3n-3 (retain P, do NOT retain tip_slope)
+    const int n = (int)((limit + 4) / 3 + 2);
+    assert((size_t)(2 * n - 3) <= limit && (size_t)(3 * n - 3) > limit);
+    const int M_sites = 96; // > BLOCK (ensures blocks() > 1)
+    std::vector<uint8_t> raw((size_t)n * M_sites);
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < M_sites; ++j)
+            raw[(size_t)i * M_sites + j] = (uint8_t)((i + j * 3) % 20);
+    const Data<20> data(n, M_sites, raw.data());
+    const auto model = even<20>(0.8);
+    const Tree small = tree(4), mid = tree(n);
+    E reused(data), fresh(data);
+    assert(reused.blocks() > 1);
+    reused.set(small, model);
+    assert(reused.P.get() && reused.tip_slope.get());
+    reused.set(mid, model);
+    fresh.set(mid, model);
+    assert(reused.P.get() && !reused.tip_slope.get());
+    assert(reused.posterior() == fresh.posterior());
+    return 0;
+}
+""")

@@ -1847,9 +1847,6 @@ static inline __attribute__((always_inline)) SparsePost run_biaffine_pair_hmm_fl
         const double sig_i = (double)smax_f;
         const double inv_em = std::exp(-sig_i);
         double* __restrict emr = ws.em_row.data();
-#ifdef _OPENMP
-        #pragma omp simd
-#endif
         for (int j = 0; j < L2; ++j) emr[j] = std::exp((double)srow[j] - sig_i);
 
         const double* __restrict pm  = ws.rM_p.data();
@@ -2008,9 +2005,6 @@ static inline __attribute__((always_inline)) SparsePost run_biaffine_pair_hmm_fl
 
         const double d1_ie = p_d1 * inv_em, e1_ie = p_e1 * inv_em;
         const double d2_ie = p_d2 * inv_em, e2_ie = p_e2 * inv_em;
-#ifdef _OPENMP
-        #pragma omp simd
-#endif
         for (int j = 1; j < L2; ++j) {
             const double md = std::exp((double)s_nxt[j] - sig_n) * bMn[j + 1];
             mdb[j]  = md;

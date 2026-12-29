@@ -15,6 +15,13 @@
 #include <omp.h>
 #endif
 
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#elif defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
+
 namespace cladon {
 
 // Reversible CTMC eigensystem for S states (S = 4 for DNA, S = 20 for AA / 3Di, S = 2 for Indel)
@@ -3422,3 +3429,7 @@ struct PhyloMLEngine {
 };
 
 } // namespace cladon
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif

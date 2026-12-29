@@ -647,3 +647,151 @@ def test_pbx_strips_prefixed_and_unprefixed_held_back_blocks_and_meta_tools(tmp_
         assert "flow" not in r.meta
         assert "rheon" not in r.meta.get("tools", {})
         assert r.meta["tools"]["cladon"] == {"v": "1.20"}
+
+
+def test_pbx_rejects_deflate_bomb_above_rfc1951_ceiling():
+    """Declared uncompressed sizes exceeding RFC-1951's exact 1,032x deflate ceiling must raise PbxError before allocation."""
+    from cladon._pbx import CODEC_DEFLATE, _decompress
+    co = zlib.compressobj(6, zlib.DEFLATED, -15)
+    small = co.compress(b"A" * 64) + co.flush()
+    # Claim an absurd 1 GiB uncompressed output from a tiny deflate stream -> must reject immediately!
+    with pytest.raises(PbxError, match="RFC-1951|ceiling"):
+        _decompress(small, CODEC_DEFLATE, 1024 * 1024 * 1024)
+
+
+def test_pbx_rejects_inconsistent_shard_nnz_before_decompression(tmp_path):
+    """A shard declaring nnz * (width + 1) > raw_size must raise PbxError before allocating or decompressing."""
+    p = tmp_path / "bad_nnz.pbx"
+    X = np.array([[2.0, 0.0], [0.0, 3.0], [1.0, 1.0], [0.0, 2.0]], dtype=np.float32)
+    _write_synthetic_pbx(p, X, ["g0", "g1"], ["id0", "id1"], np.array([0, 0, 1, 1], dtype=np.int32), ["c0", "c1"], cell_types=["T", "T", "B", "B"], include_cluster_sums=False)
+    # Tamper directory's counts.genes.values[0] to an absurdly large nnz (> raw_i) while updating CRCs cleanly
+    from cladon._pbx import HEADER, HEADER_LENGTH
+    buf = bytearray(p.read_bytes())
+    h = list(HEADER.unpack(buf[:HEADER_LENGTH]))
+    dir_off, dir_len, dir_raw = h[6], h[7], h[8]
+    d_obj = json.loads(zlib.decompress(bytes(buf[dir_off : dir_off + dir_len]), -15, dir_raw))
+    d_obj["counts"]["genes"]["values"][0] = 5000000
+    co = zlib.compressobj(6, zlib.DEFLATED, -15)
+    raw_d = json.dumps(d_obj).encode("utf-8")
+    pk_d = co.compress(raw_d) + co.flush()
+    new_dir_off = len(buf)
+    buf.extend(pk_d)
+    h[6], h[7], h[8], h[9], h[11] = new_dir_off, len(pk_d), len(raw_d), zlib.crc32(pk_d) & 0xFFFFFFFF, len(buf)
+    head_wo_crc = HEADER.pack(*h)[: HEADER_LENGTH - 4]
+    h[13] = zlib.crc32(head_wo_crc) & 0xFFFFFFFF
+    buf[:HEADER_LENGTH] = HEADER.pack(*h)
+    p.write_bytes(bytes(buf))
+    with pytest.raises(PbxError, match="inconsistent"):
+        read_pbx_profiles(p, group_by="cluster")
+
+
+def test_pbx_preserves_duplicate_gene_ids_without_silent_overwrite(tmp_path):
+    """Duplicate gene IDs/names across rows must preserve all columns and sum detected counts rather than overwriting."""
+    p = tmp_path / "dup_genes.pbx"
+    # 4 cells x 3 genes where gene 0 and gene 2 share the same gene name "DUPG":
+    # row 0 expressed in 1 cell, row 2 expressed in 2 cells -> combined detected = 3 >= min_cells=3!
+    X = np.array([
+        [5.0, 0.0, 0.0],
+        [0.0, 4.0, 6.0],
+        [0.0, 0.0, 7.0],
+        [0.0, 3.0, 0.0],
+    ], dtype=np.float32)
+    _write_synthetic_pbx(p, X, ["DUPG", "UNIQ", "DUPG"], ["ENS_DUP", "ENS_UNIQ", "ENS_DUP"], np.array([0, 0, 1, 1], dtype=np.int32), ["c0", "c1"], cell_types=["T", "T", "B", "B"], include_cluster_sums=True)
+    prof = read_pbx_profiles(p, group_by="cluster")
+    assert prof["mean_log"].shape == (2, 3), prof["mean_log"].shape
+    assert prof["genes"] == ["DUPG", "UNIQ", "DUPG"]
+    seqs = [("DUPG", "ACGTACGT"), ("UNIQ", "TGCATGCA"), ("ABSENT", "GGGGCCCC")]
+    kept = select_expressed_from_pbx(seqs, p, min_cells=3)
+    assert [nm for nm, _ in kept] == ["DUPG"], kept
+
+
+def test_pbx_fractional_em_noninteger_counts(tmp_path):
+    """Fractional EM multi-mapper float32 counts (frac_nonint == 1.0) must match between
+    cluster_sums and gene-shard fallback with zero NaN and produce a valid finite ML tree."""
+    rng = np.random.default_rng(20261229)
+    n_cells, n_genes = 24, 60
+    # 4 clusters x 6 cells with 100% non-integer positive float32 EM counts (every nonzero has fractional part!)
+    clusters = np.repeat(np.arange(4, dtype=np.int32), 6)
+    base_mu = rng.uniform(0.35, 6.75, size=(4, n_genes))
+    X = np.zeros((n_cells, n_genes), dtype=np.float32)
+    for c in range(n_cells):
+        cl = clusters[c]
+        mask = rng.random(n_genes) < 0.75
+        vals = base_mu[cl, mask] + rng.uniform(0.11, 0.89, size=int(mask.sum()))
+        # Guarantee strictly non-integer fractional values (frac_nonint == 1.0)
+        vals = np.where(np.isclose(vals, np.round(vals)), vals + 0.37, vals)
+        X[c, mask] = vals.astype(np.float32)
+    nz = X[X > 0]
+    assert float(np.mean(np.abs(nz - np.round(nz)) > 1e-4)) == 1.0
+
+    gnames = [f"EMGENE_{i}" for i in range(n_genes)]
+    gids = [f"ENSG_EM_{i:04d}" for i in range(n_genes)]
+    p_fast = tmp_path / "em_fast.pbx"
+    p_slow = tmp_path / "em_slow.pbx"
+    _write_synthetic_pbx(p_fast, X, gnames, gids, clusters, ["c0", "c1", "c2", "c3"], include_cluster_sums=True)
+    _write_synthetic_pbx(p_slow, X, gnames, gids, clusters, ["c0", "c1", "c2", "c3"], include_cluster_sums=False)
+
+    pf = read_pbx_profiles(p_fast, group_by="cluster")
+    ps = read_pbx_profiles(p_slow, group_by="cluster")
+    assert pf["used_cluster_sums"] is True and ps["used_cluster_sums"] is False
+    assert np.all(np.isfinite(pf["mean_log"])) and np.all(np.isfinite(ps["mean_log"]))
+    assert np.allclose(pf["mean_log"], ps["mean_log"], atol=1e-4, rtol=1e-4)
+
+    kept = select_expressed_from_pbx([("EMGENE_0", "ACGTACGT"), ("MISSING", "GGGGCCCC")], p_slow, min_cells=1)
+    assert [nm for nm, _ in kept] == ["EMGENE_0"]
+
+    tr = cladon.Cladon(device="cpu").infer_tree(p_slow, pbx_group_by="cluster")
+    assert np.isfinite(tr.loglik) and tr.loglik < 0.0
+    assert tr.stats["input_format"] == "pbx" and tr.stats["pbx_n_groups"] == 4
+
+
+def test_readonly_0555_package_directory_runs_without_writes(tmp_path):
+    """Running import cladon, align(), infer_tree(), and CLI tree against a 0555/0444 read-only
+    package directory must succeed without attempting any write inside the package tree."""
+    import os, shutil, stat, subprocess, sys
+    src_pkg = Path(cladon.__file__).resolve().parent
+    ro_root = tmp_path / "ro_site"
+    ro_pkg = ro_root / "cladon"
+    shutil.copytree(src_pkg, ro_pkg, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+
+    # Create a tiny synthetic .pbx outside the read-only tree
+    rng = np.random.default_rng(77)
+    X = rng.poisson(2.5, size=(12, 24)).astype(np.float32) + 0.25
+    pbx_p = tmp_path / "ro_test.pbx"
+    _write_synthetic_pbx(pbx_p, X, [f"g{i}" for i in range(24)], [f"id{i}" for i in range(24)],
+                         np.repeat(np.arange(4, dtype=np.int32), 3), ["a", "b", "c", "d"], include_cluster_sums=True)
+    out_nwk = tmp_path / "out.nwk"
+
+    # Lock entire package tree to 0555 (dirs) / 0444 (files)
+    all_dirs = []
+    for root, dirs, files in os.walk(ro_pkg):
+        all_dirs.append(Path(root))
+        for fn in files:
+            os.chmod(Path(root) / fn, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+    for d in reversed(all_dirs):
+        os.chmod(d, stat.S_IRUSR | stat.S_IXUSR | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
+    try:
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(ro_root)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        code = (
+            "import cladon; "
+            "cl = cladon.Cladon(device='cpp_lite'); "
+            "r = cl.align([('a','ACGTACGTACGTACGT'),('b','ACGTACGTACGTACGT'),('c','ACGTACGTACGTACGT')], alphabet='dna', run_null_calibration=False); "
+            "assert len(r.aligned_seqs) == 3; "
+            f"t = cl.infer_tree({str(pbx_p)!r}); "
+            "assert t.loglik < 0.0"
+        )
+        p1 = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+        assert p1.returncode == 0, p1.stderr
+        p2 = subprocess.run([sys.executable, "-m", "cladon.cli", "tree", str(pbx_p), "-o", str(out_nwk)],
+                            env=env, capture_output=True, text=True)
+        assert p2.returncode == 0 and out_nwk.exists() and ";" in out_nwk.read_text(), p2.stderr
+        # Confirm zero __pycache__ or new files created inside ro_pkg
+        assert not any(ro_pkg.rglob("__pycache__"))
+    finally:
+        for d in all_dirs:
+            os.chmod(d, 0o755)
+        for root, _, files in os.walk(ro_pkg):
+            for fn in files:
+                os.chmod(Path(root) / fn, 0o644)
