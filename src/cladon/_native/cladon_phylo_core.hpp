@@ -2067,7 +2067,8 @@ struct PhyloMLEngine {
             }
         }
 
-        if (per_pat_ll) per_pat_ll->assign(P, 0.0);
+        const int P_tot = P + (has_aux_indel ? M_ind : 0);
+        if (per_pat_ll) per_pat_ll->assign(P_tot, 0.0);
         double tot_ll = 0.0, tot_d1 = 0.0, tot_d2 = 0.0;
 
         constexpr int BLK_P = 64;
@@ -2157,7 +2158,14 @@ struct PhyloMLEngine {
             }
         }
 
-        if (has_aux_indel) {
+            blk_ll[bi] = b_ll;
+            if (need_deriv) { blk_d1[bi] = b_d1; blk_d2[bi] = b_d2; }
+        }
+        for (int bi = 0; bi < n_blks; ++bi) { tot_ll += blk_ll[bi]; if (need_deriv) { tot_d1 += blk_d1[bi]; tot_d2 += blk_d2[bi]; } }
+
+        // Auxiliary indel likelihood evaluated exactly ONCE per edge_loglik() call (not per 64-pattern block!)
+        // and recorded in per_pat_ll[P..P+M_ind-1] for independent indel-channel RELL resampling.
+        if (has_aux_indel && M_ind > 0) {
             double Pi[4], dPi[4], d2Pi[4];
             if (need_deriv) indel_model.transition_P_d1_d2(t * mu_indel, Pi, dPi, d2Pi);
             else            indel_model.transition_P(t * mu_indel, Pi);
@@ -2169,26 +2177,25 @@ struct PhyloMLEngine {
             const double* iscv = itipv ? nullptr : ind_scale[dv].data();
             for (int p = 0; p < M_ind; ++p) {
                 double wp = indel_w[p];
+                if (wp <= 0.0) continue;
                 double u0 = itipu ? (itipu[p] == 1 ? 0.0 : 1.0) : ilu[2*p];
                 double u1 = itipu ? (itipu[p] == 0 ? 0.0 : 1.0) : ilu[2*p+1];
                 double v0 = itipv ? (itipv[p] == 1 ? 0.0 : 1.0) : ilv[2*p];
                 double v1 = itipv ? (itipv[p] == 0 ? 0.0 : 1.0) : ilv[2*p+1];
                 double L0 = indel_model.pi[0]*u0*(Pi[0]*v0 + Pi[1]*v1) + indel_model.pi[1]*u1*(Pi[2]*v0 + Pi[3]*v1);
-                b_ll += wp * (std::log(std::max(L0, 1e-300)) + (iscu ? iscu[p] : 0.0) + (iscv ? iscv[p] : 0.0));
+                double ll_ind = std::log(std::max(L0, 1e-300)) + (iscu ? iscu[p] : 0.0) + (iscv ? iscv[p] : 0.0);
+                tot_ll += wp * ll_ind;
+                if (per_pat_ll) (*per_pat_ll)[P + p] = ll_ind;
                 if (need_deriv) {
                     double L1 = mu_indel * (indel_model.pi[0]*u0*(dPi[0]*v0 + dPi[1]*v1) + indel_model.pi[1]*u1*(dPi[2]*v0 + dPi[3]*v1));
                     double L2 = mu_indel * mu_indel * (indel_model.pi[0]*u0*(d2Pi[0]*v0 + d2Pi[1]*v1) + indel_model.pi[1]*u1*(d2Pi[2]*v0 + d2Pi[3]*v1));
                     double g1 = L1 / std::max(L0, 1e-300);
                     double g2 = L2 / std::max(L0, 1e-300) - g1 * g1;
-                    b_d1 += wp * g1;
-                    b_d2 += wp * g2;
+                    tot_d1 += wp * g1;
+                    tot_d2 += wp * g2;
                 }
             }
-            }
-            blk_ll[bi] = b_ll;
-            if (need_deriv) { blk_d1[bi] = b_d1; blk_d2[bi] = b_d2; }
         }
-        for (int bi = 0; bi < n_blks; ++bi) { tot_ll += blk_ll[bi]; if (need_deriv) { tot_d1 += blk_d1[bi]; tot_d2 += blk_d2[bi]; } }
 
         if (d1_out) *d1_out = tot_d1;
         if (d2_out) *d2_out = tot_d2;
@@ -3219,8 +3226,79 @@ struct PhyloMLEngine {
             }
         }
 
+        // Independent indel-channel RELL multinomial table (exact separate M_ind_eff -> zero sequence M_eff inflation!):
+        const bool use_ind_rell = (has_aux_indel && M_ind > 0);
+        double W_ind_tot = 0.0;
+        int M_ind_eff = 0;
+        std::vector<float> W_boot_ind;
+        if (use_ind_rell) {
+            for (int p = 0; p < M_ind; ++p) W_ind_tot += indel_w[p];
+            M_ind_eff = std::max(1, (int)std::llround(W_ind_tot));
+            W_boot_ind.assign((size_t)B_RELL * (size_t)M_ind, 0.0f);
+            std::vector<double> ia_prob(M_ind);
+            std::vector<int> ia_idx(M_ind);
+            {
+                std::vector<double> sc(M_ind);
+                std::vector<int> sq, lq;
+                sq.reserve(M_ind); lq.reserve(M_ind);
+                for (int p = 0; p < M_ind; ++p) {
+                    sc[p] = (indel_w[p] / std::max(1e-12, W_ind_tot)) * (double)M_ind;
+                    if (sc[p] < 1.0) sq.push_back(p); else lq.push_back(p);
+                }
+                while (!sq.empty() && !lq.empty()) {
+                    int s = sq.back(); sq.pop_back();
+                    int l = lq.back(); lq.pop_back();
+                    ia_prob[s] = sc[s]; ia_idx[s] = l;
+                    sc[l] = (sc[l] + sc[s]) - 1.0;
+                    if (sc[l] < 1.0) sq.push_back(l); else lq.push_back(l);
+                }
+                for (int l : lq) { ia_prob[l] = 1.0; ia_idx[l] = l; }
+                for (int s : sq) { ia_prob[s] = 1.0; ia_idx[s] = s; }
+            }
+            const uint64_t ind_seed = base_seed ^ 0x517cc1b727220a95ULL ^ ((uint64_t)M_ind << 17);
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) if (B_RELL >= 64)
+#endif
+            for (int b = 0; b < B_RELL; ++b) {
+                uint64_t rst = ind_seed ^ ((uint64_t)(b + 1) * 0x94d049bb133111ebULL);
+                auto next_u64 = [&]() -> uint64_t {
+                    uint64_t z = (rst += 0x9e3779b97f4a7c15ULL);
+                    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+                    return z ^ (z >> 31);
+                };
+                auto next_u01 = [&]() -> double { return (double)(next_u64() >> 11) * (1.0 / 9007199254740992.0); };
+                float* wbi = W_boot_ind.data() + (size_t)b * (size_t)M_ind;
+                if (M_ind_eff <= 65536) {
+                    for (int m = 0; m < M_ind_eff; ++m) {
+                        uint64_t r = next_u64();
+                        int col = (int)((__uint128_t)r * (uint64_t)M_ind >> 64);
+                        double u = next_u01();
+                        int idx = (u < ia_prob[col]) ? col : ia_idx[col];
+                        wbi[idx] += 1.0f;
+                    }
+                } else {
+                    for (int p = 0; p < M_ind; ++p) {
+                        double lam = indel_w[p];
+                        if (lam <= 0.0) continue;
+                        if (lam < 30.0) {
+                            double L_p = std::exp(-lam), prod = 1.0;
+                            int k = 0;
+                            do { k++; prod *= std::max(1e-15, next_u01()); } while (prod > L_p);
+                            wbi[p] = (float)(k - 1);
+                        } else {
+                            double u1 = std::max(1e-15, next_u01()), u2 = next_u01();
+                            double z = std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2);
+                            wbi[p] = (float)std::max(0.0, std::round(lam + std::sqrt(lam) * z));
+                        }
+                    }
+                }
+            }
+        }
+
         std::vector<double> pat_ll0, pat_ll1, pat_ll2, pat_ll_star;
         std::vector<float> ap_v(P), bp_v(P);
+        std::vector<float> ap_ind(use_ind_rell ? M_ind : 0), bp_ind(use_ind_rell ? M_ind : 0);
         int E = (int)T.edges.size();
         for (int e = 0; e < E; ++e) {
             int u = T.edges[e].u, v = T.edges[e].v;
@@ -3290,13 +3368,31 @@ struct PhyloMLEngine {
                 bp_v[p] = (float)bp;
                 var_sum += pat_w[p] * (ap * ap + bp * bp);
             }
+            if (use_ind_rell) {
+                double mai = 0.0, mbi = 0.0;
+                for (int p = 0; p < M_ind; ++p) {
+                    mai += indel_w[p] * (pat_ll0[P + p] - pat_ll1[P + p]);
+                    mbi += indel_w[p] * (pat_ll0[P + p] - pat_ll2[P + p]);
+                }
+                mai /= std::max(1.0, W_ind_tot);
+                mbi /= std::max(1.0, W_ind_tot);
+                for (int p = 0; p < M_ind; ++p) {
+                    double ap = (pat_ll0[P + p] - pat_ll1[P + p]) - mai;
+                    double bp = (pat_ll0[P + p] - pat_ll2[P + p]) - mbi;
+                    ap_ind[p] = (float)ap;
+                    bp_ind[p] = (float)bp;
+                    var_sum += indel_w[p] * (ap * ap + bp * bp);
+                }
+            }
             if (var_sum <= 1e-12) { T.edges[e].support = (delta_obs > 1e-4) ? 1.0 : 0.0; continue; }
 
             int n_pass = 0;
             const float* ap_ptr = ap_v.data();
             const float* bp_ptr = bp_v.data();
+            const float* api_ptr = use_ind_rell ? ap_ind.data() : nullptr;
+            const float* bpi_ptr = use_ind_rell ? bp_ind.data() : nullptr;
 #ifdef _OPENMP
-            #pragma omp parallel for reduction(+:n_pass) schedule(static) if (B_RELL * P >= 32768)
+            #pragma omp parallel for reduction(+:n_pass) schedule(static) if (B_RELL * (P + (use_ind_rell ? M_ind : 0)) >= 32768)
 #endif
             for (int b = 0; b < B_RELL; ++b) {
                 const float* wb = W_boot.data() + (size_t)b * (size_t)P;
@@ -3305,6 +3401,14 @@ struct PhyloMLEngine {
                     float w = wb[p];
                     A += (double)w * (double)ap_ptr[p];
                     B += (double)w * (double)bp_ptr[p];
+                }
+                if (use_ind_rell) {
+                    const float* wbi = W_boot_ind.data() + (size_t)b * (size_t)M_ind;
+                    for (int p = 0; p < M_ind; ++p) {
+                        float w = wbi[p];
+                        A += (double)w * (double)api_ptr[p];
+                        B += (double)w * (double)bpi_ptr[p];
+                    }
                 }
                 double x0 = 0.0, x1 = -A, x2 = -B;
                 double xmax = std::max({x0, x1, x2});

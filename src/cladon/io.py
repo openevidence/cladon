@@ -157,12 +157,12 @@ def _revcomp_clean_dna(seq: str) -> str:
 
 def detect_coding_orf(seqs: Sequence[str], alpha: float = 0.01) -> Tuple[bool, int, float]:
     """
-    Exact single-sequence non-coding ORF null test across all 6 reading frames
+    Single-law non-coding ORF null test across all 6 reading frames
     (forward frames 0, 1, 2 and reverse-complement frames 3, 4, 5 representing RC + 0, 1, 2):
-    Under an i.i.d. nucleotide null with empirical base frequencies on that strand,
-    p_stop = pT*pA*pA + pT*pA*pG + pT*pG*pA, and the union bound across all 6 frames gives
-    p = min(1, 6 * (1 - p_stop)^m_med). Evaluated on the median-length stop-free sequence
-    requiring >= 90% of unique sequences to be stop-free in that frame.
+    Combines the 1st-order Markov dinucleotide stop rate p_stop with the empirical out-of-frame
+    stop rate p_other via p_eff = min(0.5, max(p_stop, p_other)) and applies the 6-frame union
+    bound p = min(1, 6 * (1 - p_eff)^m_med) across the median length of all testable unique
+    sequences (>= 20 internal codons), requiring 100% of testable sequences to be stop-free.
     Returns (is_coding, best_frame_0_to_5, p_value), where frame >= 3 denotes reverse-complement frame (frame - 3).
     """
     cleaned = [s.replace("-", "").replace(".", "").upper().replace("U", "T") for s in seqs]
@@ -174,51 +174,81 @@ def detect_coding_orf(seqs: Sequence[str], alpha: float = 0.01) -> Tuple[bool, i
     stops = {"TAA", "TAG", "TGA"}
 
     def eval_strand(uniq_s, frame_offset: int):
-        ca = sum(s.count("A") for s in uniq_s)
-        cc = sum(s.count("C") for s in uniq_s)
-        cg = sum(s.count("G") for s in uniq_s)
-        ct = sum(s.count("T") for s in uniq_s)
-        tot = ca + cc + cg + ct
+        # 1st-order Markov dinucleotide model (captures TA/TG/CpG suppression in vertebrate non-coding DNA!)
+        bidx = {"A": 0, "C": 1, "G": 2, "T": 3}
+        mono = [0, 0, 0, 0]
+        di = [[0, 0, 0, 0] for _ in range(4)]
+        for s in uniq_s:
+            prev = -1
+            for ch in s:
+                cur = bidx.get(ch, -1)
+                if cur >= 0:
+                    mono[cur] += 1
+                    if prev >= 0:
+                        di[prev][cur] += 1
+                prev = cur
+        tot = sum(mono)
         if tot < 120:
             return []
-        pA, pC, pG, pT = ca / tot, cc / tot, cg / tot, ct / tot
-        p_stop = pT * pA * pA + pT * pA * pG + pT * pG * pA
+        pT = mono[3] / tot
+        def trans(a: int, b: int) -> float:
+            sa = sum(di[a])
+            return (di[a][b] / sa) if sa > 0 else 0.0
+        p_stop = pT * (trans(3, 0) * (trans(0, 0) + trans(0, 2)) + trans(3, 2) * trans(2, 0))
         if p_stop <= 1e-4 or p_stop >= 0.5:
             return []
-        log_1mp = math.log(1.0 - p_stop)
+
+
         cands = []
         for f in (0, 1, 2):
+            # Collect testable sequences (internal >= 20 codons) FIRST so short <63-nt fragments never break the denominator!
+            n_testable = 0
             n_ok = 0
             lens_ok = []
+            other_stops = 0
+            other_codons = 0
             for s in uniq_s:
                 sub = s[f:]
                 nc = len(sub) // 3
                 internal = max(0, nc - 1)
                 if internal < 20:
                     continue
+                n_testable += 1
                 has_stop = False
                 for i in range(internal):
                     if sub[3 * i : 3 * i + 3] in stops:
                         has_stop = True
                         break
-                if not has_stop:
-                    n_ok += 1
-                    lens_ok.append(internal)
-            frac = n_ok / len(uniq_s)
-            if frac < 0.90 or not lens_ok:
+                if has_stop:
+                    continue
+                n_ok += 1
+                lens_ok.append(internal)
+                for fo in (0, 1, 2):
+                    if fo == f:
+                        continue
+                    sub_o = s[fo:]
+                    int_o = max(0, (len(sub_o) // 3) - 1)
+                    other_codons += int_o
+                    for i in range(int_o):
+                        if sub_o[3 * i : 3 * i + 3] in stops:
+                            other_stops += 1
+            if n_testable < 1 or n_ok < n_testable or not lens_ok:
                 continue
             lens_ok.sort()
             m_med = lens_ok[len(lens_ok) // 2]
-            p_val = min(1.0, 6.0 * math.exp(m_med * log_1mp))
+            p_other = (other_stops / other_codons) if other_codons > 0 else 0.0
+            p_eff = min(0.5, max(p_stop, p_other))
+            p_val = min(1.0, 6.0 * math.exp(m_med * math.log(max(1e-12, 1.0 - p_eff))))
+            frac = n_ok / n_testable
             is_canon_strand = (frame_offset == 3) if rc_canon else (frame_offset == 0)
-            cands.append((p_val, -frac, -m_med, 0 if is_canon_strand else 1, f, frame_offset + f))
+            cands.append((p_val, -other_stops, -frac, -m_med, 0 if is_canon_strand else 1, f, frame_offset + f))
         return cands
 
     all_cands = eval_strand(uniq_fwd, 0) + eval_strand(uniq_rc, 3)
     if not all_cands:
         return False, 0, 1.0
     all_cands.sort()
-    best_p, _, _, _, _, best_f = all_cands[0]
+    best_p, _, _, _, _, _, best_f = all_cands[0]
     return (best_p <= alpha), best_f, best_p
 
 @dataclass

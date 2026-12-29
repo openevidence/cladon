@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.19.0] - 2026-12-28
+
+### Added & Changed
+- **100k-tip ML phylogeny scaling & common-host CUDA fixes (`cladon_parsimony.hpp`, `cladon_tree_engine.hpp`, `cladon_tree_search.hpp`, `cladon_branch_support.hpp`, `cladon_cuda.hpp`, `engine.py`):**
+  - Single-traversal parsimony/search arenas, wide-alignment pattern-tiled support scoring, shared-frontier 5-branch NNI swap fitting, and early parsed-sequence string release accelerate large ML phylogenies **5.89–13.58x** on 16-vCPU CPU at up to **4.15x** lower RAM while keeping bit-exact log-likelihoods vs. v1.17.0: `yule_50k_dna` (888.8 to 148.9 s / **5.97x**, 1159.4 to 1069.3 MB), `yule_100k_dna` (2211.3 to 186.9 s / **11.83x**, 2147.1 to 2049.5 MB), `yule_50k_prot_600` (2541.5 to 187.2 s / **13.58x**, 3904.6 to 1611.1 MB), `yule_100k_prot_1200` (2450.3 to 416.1 s / **5.89x**, 15427.2 to 3720.6 MB), `SILVA 5,000` CPU (62.5 to 42.1 s / **1.49x**, 357.0 to 263.0 MB), `SILVA 5,000` 1x L4 (29.5 to 27.1 s, 447.3 to 435.2 MB), and `SILVA 10,000` 1x L4 (74.4 to 62.3 s, 602.5 to 517.4 MB).
+  - Common-host `Device<S>::grid_rows` paging (`<= 65,535` rows per launch) and release-before-allocate `Buffer<T>::reserve` in `cladon_cuda.hpp` enable zero-`nvcc` bare-driver CUDA `TreeEngine<S>` bit-exact `CPU == CUDA` parity up to **100,000 tips** (`6/6` verified: `dna_404`, `dna_500`, `prot_140`, `silva_5000`, `yule_65536_dna`, `yule_100000_dna`) with zero `.fatbin` changes.
+- **16-state `RnaHelixCTMC` covariance-model ncRNA alignment (`cladon_rna_structure.hpp`, `cladon_unified_msa.hpp`, `cladon_native.cpp`, `engine.py`):**
+  - Strictly gated to `alphabet="rna"` (`A_dim == 4`), combining 0.25/nt overflow-safe McCaskill partition-function folding (finite on 195-bp pure-GC inverted repeats inside `MAX_SPAN = 400`), symmetric outer+inner Watson–Crick + wobble helix transition stacks (`RnaHelixCTMC`), balanced file-scope `fp-contract=off` pragmas, and consensus secondary-structure template refinement.
+  - On matched 1x L4 vs. v1.17.0: `Rfam ncRNA` (20) rises to **0.8959 / 0.6999** (+1.54 pp TC), `Rfam69` (64) rises to **0.8569 / 0.2874** (+1.41 / +3.76 pp, ColExp 1.7375 to 1.1674), and `Rfam Large N >= 700` (19) rises to **0.8815 / 0.2635** (+1.27 / +4.45 pp, ColExp 1.7499 to 1.1149), trading RNA wall time and memory for base-pair folding while keeping 100% bit-exact protein & DNA MSA parity vs. v1.17.0 and **0/180** prepared L4 nulls.
+- **Zero-dependency PBX v1 (`.pbx`) ingestion (`_pbx.py`, `engine.py`, `cli.py`, `__init__.py`):**
+  - Pure `numpy` + Python stdlib PBX v1 binary reader (`PbxReader`, `PbxError`, `is_pbx_source`, `read_pbx_profiles`, `select_expressed_from_pbx`) supporting local paths and HTTP(S) Range URLs, CRC-32 and shard-index bounds verification, fast `cluster_sums` extraction, deflate-raw gene-shard fallback without `scipy` or `zstandard`, legacy held-back block filtering, scale-invariant 4-state quartile discretization for `cladon tree data.pbx [--pbx-group-by cluster]`, and `--pbx-filter` expressed-gene FASTA filtering in `align`/`align_and_tree`.
+- **Calibration & safety fixes (`cladon_phylo_core.hpp`, `cladon_branch_support.hpp`, `io.py`, `engine.py`, `cladon_cuda_drv.hpp`, `encoder.py`):**
+  - Hoists `--indel` auxiliary log-likelihood outside the rate-block loop (single evaluation) and draws independent sequence-pattern (`M_seq`) and indel-pattern (`M_ind_eff`) deterministic SplitMix64 Walker-alias RELL replicates without inflating sequence variance.
+  - Evaluates unconditional 5-branch profiled local NNI branch supports on CPU and CUDA (`0/145` star-tree FP95; `0/56` `dna_59` seed flips).
+  - Updates `detect_coding_orf` to filter testable sequences (`>= 20` internal codons) before denominator checks and pair out-of-frame stop contrast with 1st-order Markov dinucleotide stop probability when alternate frames are open (handling `< 63`-nt fragments, high-GC coding exons, pseudogenes, and TA/TG-suppressed non-coding DNA).
+  - Canonicalizes reference row order and uses a single `log(col_occ)` occupancy transition prior (removing double occupancy emission scaling) in `add_to_alignment`.
+  - Adds actionable `device="cuda"` driver/library fallback diagnostics and permanent regression suites (`tests/test_v1190_calibration_and_safety_invariants.py`, `tests/test_v1190_cuda_tree_megascale.py`, `tests/test_v1190_rna_covariance_model.py`, `tests/test_pbx_ingestion.py`); tracked open constants unchanged (`9` MSA, `0` phylogeny).
+
 ## [1.17.0] - 2026-12-27
 
 ### Added & Changed

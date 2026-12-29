@@ -388,6 +388,96 @@ int main() {
         assert sum(fitted[part]) > sum(alone[part]), (name, fitted[part], alone[part])
 
 
+def test_protein_masks_do_not_interfere_across_sites_cpp():
+    """All amino acid subsets can be joined and counted even beside different masks."""
+    _run_cpp(SETUP + r"""
+#include <cassert>
+int main() {
+    using T = Masks<20>;
+    for (unsigned k = 0; k <= T::ANY; ++k) {
+        T::Word a{}, b{}, out{};
+        int conflicts = 0, seen = 0;
+        for (int j = 0; j < T::SITES; ++j) {
+            const uint64_t x = (k + ((j + 1) % T::DIGITS) * T::ANY) & T::ANY;
+            const uint64_t y = ((k ^ (T::ANY >> (j % 20))) + j) & T::ANY;
+            a.v[j / T::DIGITS] |= x << (T::STEP * (j % T::DIGITS));
+            b.v[j / T::DIGITS] |= y << (T::STEP * (j % T::DIGITS));
+            conflicts += !(x & y);
+            seen += x != T::ANY;
+        }
+        assert(T::observed(a) == seen);
+        Fitch<20>::merge(&out, &a, &b, 1);
+        assert(Fitch<20>::conflicts(&a, &b, 1) == conflicts);
+        for (int j = 0; j < T::SITES; ++j) {
+            auto value = [&](const auto& v) { return (v.v[j / T::DIGITS] >> (T::STEP * (j % T::DIGITS))) & T::ANY; };
+            const auto x = value(a), y = value(b);
+            assert(value(out) == ((x & y) ? (x & y) : (x | y)));
+            assert(!(out.v[j / T::DIGITS] & T::FLAG));
+        }
+    }
+}
+""")
+
+
+def test_stepwise_addition_matches_exhaustive_scalar_joins_cpp():
+    """Every split, including ties and missing observations, agrees with a fresh all-edge search."""
+    _run_cpp(SETUP + r"""
+#include <cassert>
+
+template<int S> void check(int n, int width, bool empty, std::mt19937_64& rng) {
+    auto raw = evolve(rng, n, width, S, 12);
+    for (auto& x : raw) if (empty || rng() % 5 == 0) x = S;
+    Data<S> data(n, width, raw.data());
+    TreeSearch<S> search(data);
+    auto tree = search.grow();
+    std::vector<int> observed(n, 0), order(n);
+    for (int col : search.fitch.informative)
+        for (int i = 0; i < n; ++i) observed[i] += data.get(i, col) != Data<S>::full;
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int i, int j) { return observed[i] > observed[j]; });
+    std::vector<std::array<int, 2>> edges;
+    for (int i = 0; i < 3; ++i) edges.push_back({order[i], n});
+    auto join = [](unsigned x, unsigned y) { return (x & y) ? x & y : x | y; };
+    for (int i = 3; i < n; ++i) {
+        const int size = (int)edges.size();
+        std::vector<std::vector<int>> incident(2 * n - 2);
+        for (int d = 0; d < 2 * size; ++d) incident[edges[d / 2][d % 2]].push_back(d);
+        std::vector<int> cost(size, 0);
+        for (int col : search.fitch.informative) {
+            std::vector<unsigned> label(2 * size, 0);
+            auto state = [&](auto&& self, int d) -> unsigned {
+                if (label[d]) return label[d];
+                const int u = edges[d / 2][d % 2];
+                if (u < n) return label[d] = data.get(u, col);
+                unsigned mask = 0;
+                for (int p : incident[u]) if (p != d) mask = join(mask, self(self, p ^ 1));
+                return label[d] = mask;
+            };
+            for (int e = 0; e < size; ++e) {
+                const auto midpoint = join(state(state, 2 * e), state(state, 2 * e + 1));
+                cost[e] += !(midpoint & data.get(order[i], col));
+            }
+        }
+        const int e = (int)(std::min_element(cost.begin(), cost.end()) - cost.begin());
+        const int c = n + i - 2, v = edges[e][1];
+        edges[e][1] = c;
+        edges.push_back({c, v});
+        edges.push_back({c, order[i]});
+    }
+    assert(tree.edges.size() == edges.size());
+    for (size_t i = 0; i < edges.size(); ++i)
+        assert(tree.edges[i].u == edges[i][0] && tree.edges[i].v == edges[i][1]);
+}
+int main() {
+    std::mt19937_64 rng(404);
+    check<4>(49, 513, false, rng);
+    check<20>(49, 129, false, rng);
+    check<4>(35, 1, true, rng);
+    check<20>(35, 1, true, rng);
+}
+""")
+
+
 def test_skipping_parts_of_the_tree_loses_no_candidate_cpp():
     """The parsimony scan passes over parts of the tree that cannot hold a useful target. Looking everywhere instead gives the same trees."""
     cpp = SETUP + r"""
@@ -398,7 +488,10 @@ int main() {
     show(infer<20>(120, 150, evolve(rg, 120, 150, 20, 8), even<20>(0.7)));
 }
 """
-    everywhere = _run_cpp(cpp, edit={"cladon_parsimony.hpp": [("            if (skip(y, bound)) continue;\n", "")]})
+    everywhere = _run_cpp(cpp, edit={"cladon_parsimony.hpp": [
+        ("if (skip(y, bound)) continue;", ""),
+        ("if ((!mem.wanted || f.many[k] > 1) && skip(a.edge, limit)) { k = a.end; continue; }", ""),
+    ]})
     assert _run_cpp(cpp) == everywhere
 
 
@@ -731,3 +824,246 @@ int main() {
     return 0;
 }
 """)
+
+
+def test_parsimony_and_tree_engine_compile_no_omp_werror():
+    """Verify parsimony and tree-engine headers compile cleanly under -Wall -Wextra -Werror without -fopenmp."""
+    import subprocess, tempfile
+    from pathlib import Path
+    nat = Path(__file__).resolve().parents[1] / "src" / "cladon" / "_native"
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / "check_noomp.cpp"
+        src.write_text('#include "cladon_tree_search.hpp"\nint main() { return 0; }\n', encoding="utf-8")
+        p = subprocess.run(
+            ["g++", "-fsyntax-only", "-std=c++20", "-march=x86-64", "-Wall", "-Wextra", "-Werror", f"-I{nat}", str(src)],
+            capture_output=True, text=True,
+        )
+        assert p.returncode == 0, f"no-OMP -Werror failed:\n{p.stderr}"
+
+
+def test_tree_engine_retain_true_to_false_transition_clears_P_cpp():
+    """Verify TreeEngine<20>::set transitioning retain true -> false clears P cleanly instead of leaving stale state."""
+    _run_cpp(SETUP + r"""
+#include <cassert>
+static Tree make_chain(int N, double bl) {
+    Tree t;
+    t.N = N;
+    for (int k = 0; k < 3; ++k) t.edges.push_back({k, N, bl, 0.0});
+    for (int i = 3; i < N; ++i) {
+        const int e = (int)t.edges.size() - 1, c = N + i - 2, v = t.edges[e].v;
+        t.edges[e].v = c;
+        t.edges.push_back({c, v, bl, 0.0});
+        t.edges.push_back({i, c, bl, 0.0});
+    }
+    t.adj_node.assign((2 * N - 2) * 3, -1);
+    t.adj_edge.assign((2 * N - 2) * 3, -1);
+    t.rebuild_adj();
+    return t;
+}
+int main() {
+    std::mt19937_64 rg(77);
+    const int N = 12, M = 32;
+    std::vector<uint8_t> aln((size_t)N * M);
+    for (auto& x : aln) x = (uint8_t)(rg() % 20);
+    const Data<20> data(N, M, aln.data());
+    Model<20> m = even<20>(1.0);
+    TreeEngine<20> eng(data);
+    Tree t1 = make_chain(N, 0.1);
+    eng.set(t1, m);
+    assert(std::isfinite(eng.posterior()));
+    Tree t2 = make_chain(N, 0.25);
+    eng.set(t2, m);
+    assert(std::isfinite(eng.posterior()));
+    return 0;
+}
+""")
+
+
+def test_branch_fits_do_not_repeat_for_output_tiles():
+    """An exactly stationary likelihood needs one evaluation per rival and one pass, even when the votes span tiles."""
+    result = _run_cpp(r"""
+#include <cstdio>
+#include "cladon_branch_support.hpp"
+using namespace cladon::pathml;
+
+// The independent one-step oracle makes all branches eligible. The second
+// rival ties the fitted tree on every other branch, including the last tile.
+static int passes = 0;
+static std::vector<int> fits, scores;
+template<> void TreeEngine<4>::slopes_at_zero(const vector<int>& edges, float* row) {
+    std::fill_n(row, edges.size(), 1.0f);
+}
+template<> void TreeEngine<4>::run(Pass& a, Pass& b) {
+    ++passes;
+    for (auto* p : {&a, &b}) {
+        p->s.assign(p->swap.size(), {});  // zero gradient, zero gain
+        for (int i : p->swap) ++fits[2 * swap[i].e + swap[i].which];
+    }
+}
+template<> void TreeEngine<4>::sites(const Pass& p, float* row) {
+    for (int i : p.swap) {
+        const auto& s = swap[i];
+        ++scores[2 * s.e + s.which];
+        *row++ = s.which && (s.e % 2) ? 0.0f : -1.0f;
+    }
+}
+int main() {
+    const int n = 4 + Resampling::GROUP / (2 * Resampling::WIDTH);
+    Tree t;
+    t.N = n;
+    vector<int> inner;
+    for (int i = 0; i < n; ++i) t.edges.push_back({i, n + std::clamp(i - 1, 0, n - 3)});
+    for (int i = 0; i < n - 3; ++i) {
+        inner.push_back((int)t.edges.size());
+        t.edges.push_back({n + i, n + i + 1});
+    }
+    t.rebuild_adj();
+    const vector<uint8_t> column(n, 0);
+    Data<4> d(n, 1, column.data());
+    TreeEngine<4> engine(d);
+    engine.g.reset(t);
+    fits.resize(2 * t.edges.size());
+    scores.resize(fits.size());
+    Resampling draws(d.weight);
+    vector<size_t> l(t.edges.size()), r(l.size());
+    support_panel(engine, t, -1.0, {}, inner, draws, l, r);
+    for (int e : inner) {
+        for (int j : {0, 1}) if (fits[2*e+j] != 1 || scores[2*e+j] != 1) return 1;
+        const size_t expected = e % 2 ? DRAWS / 2 : 0;
+        if (l[e] != expected || r[e] != expected) return 2;
+    }
+    std::printf("%d\n", passes);
+}
+""")
+    assert list(map(int, result)) == [1]
+
+
+def test_cuda_resampling_spans_the_grid_limit():
+    """Exercise the host dispatcher without a device: three grids, two windows, different input and output strides."""
+    result = _run_cpp(r"""
+#include "cladon_cuda.hpp"
+#include <cstdio>
+#include <cstring>
+using namespace cladon::pathml::device;
+namespace cladon::pathml::device {
+void* allocate(size_t bytes) { return ::operator new(bytes); }
+void release(void* p) noexcept { ::operator delete(p); }
+void copy_to_device(void* to, const void* from, size_t n) { std::memcpy(to, from, n); }
+void copy_to_host(void* to, const void* from, size_t n) { std::memcpy(to, from, n); }
+
+// A CPU stand-in for one legal kernel launch. The rows are distinguishable,
+// and each draw records which row and window it received.
+void launch_resample_sum(const float* x, int P, int first, int, int rows,
+                         const int*, const uint8_t*, const int*, int width, int, bool add, float* y) {
+    if (rows > 65535) throw std::length_error("oversized grid");
+    for (int i = 0; i < rows; ++i) for (int j = 0; j < width; ++j) {
+        float& cell = y[i * width + j];
+        cell = (add ? cell : 0) + x[i * P + first] + j;
+    }
+}
+}
+struct Input {
+    static constexpr int WIDTH = 2;
+    int patterns = 3, window = 2;
+    std::vector<int> place, frequent;
+    std::vector<uint8_t> rare;
+    void hold(int) {}
+};
+struct Output {
+    std::vector<float> data;
+    void size(size_t n) { data.resize(n); }
+    float* get() { return data.data(); }
+};
+int main() {
+    constexpr int n = 2 * 65535 + 1;
+    Input in; Output out;
+    std::vector<float> x(n * in.patterns);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = (float)i;
+    try {
+        Device<4> dev;
+        dev.run_resample_sum(in, x.data(), n, in.WIDTH, out);
+    } catch (const std::length_error& e) { std::puts(e.what()); return 0; }
+    for (int i = 0; i < n; ++i) for (int j = 0; j < in.WIDTH; ++j)
+        if (out.get()[i * in.WIDTH + j] != 6 * i + 2 + 2 * j) return 1;
+    std::puts("ok");
+}
+""", "-Wall", "-Wextra", "-Werror")
+    assert result == ["ok"]
+
+def test_cuda_scratch_growth_uses_only_replacement_space():
+    """A replacement fits on this device, but the replacement plus the old array does not."""
+    result = _run_cpp(r"""
+#include "cladon_cuda.hpp"
+#include <cstdio>
+#include <new>
+using namespace cladon::pathml::device;
+namespace cladon::pathml::device {
+static void* live = nullptr;
+static constexpr size_t device_bytes = 5 * sizeof(float);
+void* allocate(size_t n) {
+    if (live || n > device_bytes) throw std::bad_alloc();
+    return live = ::operator new(n);
+}
+void release(void* p) noexcept {
+    if (!p) return;
+    if (p != live) std::terminate();
+    ::operator delete(p);
+    live = nullptr;
+}
+}
+int main() {
+    {
+        Buffer<float> buf;
+        float* p = buf.reserve(3);
+        if (p != buf.reserve(2)) return 1;
+        try { p = buf.reserve(5); }
+        catch (const std::bad_alloc&) { std::puts("overlap"); return 0; }
+        if (p != live || buf.capacity != 5) return 1;
+        try { buf.reserve(6); return 1; }
+        catch (const std::bad_alloc&) {}
+        if (buf.data || buf.capacity || live) return 1;
+        if (!buf.reserve(1)) return 1;
+    }
+    if (live) return 1;
+    std::puts("ok");
+}
+    """, "-Wall", "-Wextra", "-Werror")
+    assert result == ["ok"]
+
+
+def test_file_inference_releases_parsed_sequences(tmp_path, monkeypatch):
+    """File-owned sequence text is not part of the native alignment's lifetime."""
+    import weakref
+    import cladon.engine as engine
+
+    class Text(str):
+        pass
+
+    path = tmp_path / "aligned.fa"
+    path.write_text(">a\nAACG\n>b\nACCG\n>c\nTGGA\n>d\nTTGA\n")
+    read = engine.parse_fasta
+    records = read(path)
+    model = cladon.Cladon(device="cpu")
+    expected = model.infer_tree(records, alphabet="dna")
+    native = model.lib
+    refs, live = [], []
+
+    def inspect_rows(path):
+        rows = [(n, Text(s)) for n, s in read(path)]
+        refs.extend(weakref.ref(s) for _, s in rows)
+        return rows
+
+    class Probe:
+        def __getattr__(self, name):
+            return getattr(native, name)
+
+        def cladon_infer_tree(self, *args):
+            live.append(sum(ref() is not None for ref in refs))
+            return native.cladon_infer_tree(*args)
+
+    monkeypatch.setattr(engine, "parse_fasta", inspect_rows)
+    model.lib = Probe()
+    actual = model.infer_tree(path, alphabet="dna")
+    assert actual.newick == expected.newick and actual.loglik == expected.loglik
+    assert len(refs) == len(records)
+    assert live == [0]

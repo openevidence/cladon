@@ -391,7 +391,7 @@ template<int S> struct Stats {
     Mat<S> num{};
     double ll = 0.0;
 
-    void accumulate(const Tree& t, const Model<S>& m, const Array<double>& covariance) {
+    void accumulate(const Tree& t, const Model<S>& m, const Array<double>& covariance, const int* slot = nullptr) {
         int E = (int)t.edges.size();
         branch.resize(E); num.fill(0.0);
         vector<Mat<S>> counts(E);
@@ -402,7 +402,8 @@ template<int S> struct Stats {
             auto& c = counts[e]; c.fill(0.0);
             for (int r = 0; r < RATES; ++r) {
                 double T = t.edges[e].length * m.rate[r];
-                auto G = m.frechet(&covariance[((size_t)e * RATES + r) * S * S], T);
+                const int edge = slot ? slot[e] : e;
+                auto G = m.frechet(&covariance[((size_t)edge * RATES + r) * S * S], T);
                 auto& y = branch[e][r]; y = {};
                 for (int i = 0; i < S; ++i) {
                     double w = std::max(0.0, G[i * S + i]);

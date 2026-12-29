@@ -9,10 +9,24 @@ namespace pathml {
 
 typedef uint64_t Bits4 __attribute__((vector_size(32), aligned(32)));
 typedef uint64_t Bits8 __attribute__((vector_size(64), aligned(64)));
-typedef uint32_t Masks8 __attribute__((vector_size(32), aligned(32)));
-typedef uint32_t Masks16 __attribute__((vector_size(64), aligned(64)));
-struct Half { using B = Bits4; using M = Masks8; };            // what the processor handles at once
-struct Full { using B = Bits8; using M = Masks16; };
+struct Half { using B = Bits4; };            // what the processor handles at once
+struct Full { using B = Bits8; };
+
+// Vector population counts are an optional x86 instruction independent of AVX-512F.
+#if CLADON_X86
+#define CLADON_POPCNT __attribute__((target("avx512f,avx512dq,avx512bw,avx512vl,avx2,fma,popcnt,avx512vpopcntdq"))) static
+#else
+#define CLADON_POPCNT static
+#endif
+struct Packed : Full {};
+inline bool packed_cpu() {
+#if CLADON_X86
+    static const bool enabled = zmm_cpu() && __builtin_cpu_supports("avx512vpopcntdq");
+    return enabled;
+#else
+    return false;
+#endif
+}
 
 // Sets of possible states at many sites. Few states: one bit per site for every state, 64 sites in each of eight lanes.
 template<int S> struct Planes {
@@ -31,6 +45,10 @@ template<int S> struct Planes {
         CLADON_INLINE const B& at(const Lanes& x, int h) { return reinterpret_cast<const B*>(x.v)[h]; }
         CLADON_INLINE B& at(Lanes& x, int h) { return reinterpret_cast<B*>(x.v)[h]; }
         CLADON_INLINE void count(B& x) {                       // sites set in every lane
+            if constexpr (std::is_same_v<X, Packed>) {
+                for (int i = 0; i < N; ++i) x[i] = std::popcount((uint64_t)x[i]);
+                return;
+            }
             x -= (x >> 1) & 0x5555555555555555ULL;
             x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);
             x = (x + (x >> 4)) & 0x0f0f0f0f0f0f0f0fULL;
@@ -45,6 +63,19 @@ template<int S> struct Planes {
                 for (int s = 0; s < S; ++s) { const B p = at(x[k][s], h), q = at(y[k][s], h); at(o[k][s], h) = (p & q) | ((p | q) & ~ok); }
             }
         }
+        CLADON_INLINE int insertion(const Word* x, const Word* left, const Word* right, int width) {
+            B sum[H]{};
+            for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h) {
+                B any{}, exact{}, broad{};
+                for (int s = 0; s < S; ++s) {
+                    const B a = at(left[k][s], h), b = at(right[k][s], h), row = at(x[k][s], h);
+                    any |= a & b; exact |= a & b & row; broad |= (a | b) & row;
+                }
+                B loss = ~(exact | (~any & broad));
+                count(loss); sum[h] += loss;
+            }
+            return total(sum, 0, 8);
+        }
         CLADON_INLINE int conflicts(const Word* x, const Word* y, int width) {
             B sum[H]{};
             for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h) {
@@ -56,12 +87,9 @@ template<int S> struct Planes {
             }
             return total(sum, 0, 8);
         }
-        CLADON_INLINE void seen(Word* o, const Word* x, const Word* y, int width) {      // y: null for a taxon, which adds nothing where it has no state
-            for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h) {
-                B missing = ~B{};
-                if (!y) for (int s = 0; s < S; ++s) missing &= at(x[k][s], h);
-                for (int s = 0; s < S; ++s) at(o[k][s], h) = y ? at(x[k][s], h) | at(y[k][s], h) : at(x[k][s], h) & ~missing;
-            }
+        CLADON_INLINE void unite(Word* o, const Word* x, const Word* y, int width) {
+            for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h)
+                for (int s = 0; s < S; ++s) at(o[k][s], h) = at(x[k][s], h) | at(y[k][s], h);
         }
         CLADON_INLINE void match(Lanes* o, const Word* x, const Word* y, int width) {    // sites where x and y agree
             for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h) {
@@ -70,16 +98,32 @@ template<int S> struct Planes {
                 at(o[k], h) = ok;
             }
         }
-        CLADON_INLINE void reach(const Word* x, const Word* above, const Word* inside, const Lanes* home, int width, int classes, const int* from, Lanes* tmp, int* saved, int* lost) {
+        template<bool Changing = false> CLADON_INLINE void reach(const Word* x, const Word* edge, const Word* above, const Word* original, const Lanes* home, int width, int classes, const int* from, Lanes* tmp, int* saved, int* lost) {
             B *more = reinterpret_cast<B*>(tmp), *less = more + width * H;
             for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h) {
-                B can{};
-                for (int s = 0; s < S; ++s) can |= at(x[k][s], h) & (at(above[k][s], h) | at(inside[k][s], h));
+                B can{}, altered{};
+                for (int s = 0; s < S; ++s) {
+                    can |= at(x[k][s], h) & at(edge[k][s], h);
+                    if constexpr (Changing) altered |= at(above[k][s], h) ^ at(original[k][s], h);
+                }
+                if constexpr (Changing) can |= at(home[k], h) & altered;
                 B p = can & ~at(home[k], h), q = at(home[k], h) & ~can;
                 count(p); count(q);
                 more[k * H + h] = p; less[k * H + h] = q;
             }
             for (int r = 0; r < classes; ++r) { saved[r] = total(more, from[r], from[r + 1]); lost[r] = total(less, from[r], from[r + 1]); }
+        }
+        // This incoming set is the original one. Every deeper joint set is then unchanged too.
+        CLADON_INLINE void score(const Word* x, const Word* edge, const Lanes* home, int width, int classes, const int* from, Lanes* tmp, int* gain, int* diff) {
+            B *more = reinterpret_cast<B*>(tmp), *less = more + width * H;
+            for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h) {
+                B now{};
+                for (int s = 0; s < S; ++s) now |= at(x[k][s], h) & at(edge[k][s], h);
+                B changed = now ^ at(home[k], h), better = now & changed;
+                count(changed); count(better);
+                more[k * H + h] = better; less[k * H + h] = changed;
+            }
+            for (int r = 0; r < classes; ++r) { diff[r] = total(less, from[r], from[r + 1]); gain[r] = 2 * total(more, from[r], from[r + 1]) - diff[r]; }
         }
         // Moves on to the edge behind which `behind` lies: out = sets of everything on its near side; what x would save there, by class.
         CLADON_INLINE void cross(Word* out, const Word* x, const Word* above, const Word* next, const Word* behind, const Lanes* home, int width, int classes, const int* from, Lanes* tmp, int* gain, int* diff) {
@@ -105,53 +149,107 @@ template<int S> struct Planes {
     };
 };
 
-// Many states: a mask of them for every site, sixteen sites to a word.
+// One guard bit above each site's S state bits. Adding the state-bit
+// mask sets that guard iff a state was present, without a carry to the
+// next site. On proteins this fits three positions in each uint64_t.
 template<int S> struct Masks {
-    static constexpr int SITES = 16, GROUP = 16;
-    static constexpr uint32_t ANY = (1u << S) - 1u;
-    struct alignas(64) Lanes { uint32_t v[16]; };
+    static constexpr int STEP = S + 1, DIGITS = 64 / STEP;
+    static_assert(DIGITS > 0);
+    static constexpr int SITES = 8 * DIGITS, GROUP = SITES;
+    static constexpr uint64_t ANY = (uint64_t(1) << S) - 1;
+    static constexpr uint64_t ONES = [] {
+        uint64_t val = 0;
+        for (int i = 0; i < DIGITS; ++i) val |= uint64_t(1) << (i * STEP);
+        return val;
+    }();
+    static constexpr uint64_t USED = ONES * ANY, FLAG = ONES << S;
+    struct alignas(64) Lanes { uint64_t v[8]; };
     using Word = Lanes;
-    static void put(Word& w, int site, int state) { w.v[site] = state < S ? 1u << state : ANY; }
-    static int observed(const Word& w) { int n = 0; for (uint32_t x : w.v) n += x != ANY; return n; }
+    static void put(Word& w, int site, int state) {
+        const uint64_t x = state < S ? uint64_t(1) << state : ANY;
+        w.v[site / DIGITS] |= x << ((site % DIGITS) * STEP);
+    }
+    static int observed(const Word& w) {
+        int n = 0;
+        for (uint64_t x : w.v) n += std::popcount((((~x) & USED) + USED) & FLAG);
+        return n;
+    }
+
     template<class X> struct Kernel {
-        using M = typename X::M;
-        static constexpr int N = sizeof(M) / 4, H = 16 / N;
+        using M = typename X::B;
+        static constexpr int N = sizeof(M) / 8, H = 8 / N;
         CLADON_INLINE const M& at(const Lanes& x, int h) { return reinterpret_cast<const M*>(x.v)[h]; }
         CLADON_INLINE M& at(Lanes& x, int h) { return reinterpret_cast<M*>(x.v)[h]; }
-        CLADON_INLINE int total(const M& x) { const uint32_t* v = reinterpret_cast<const uint32_t*>(&x); uint32_t s = 0; for (int j = 0; j < N; ++j) s += v[j]; return (int)s; }
-        CLADON_INLINE M join(const M& p, const M& q) { const M both = p & q; return both != 0 ? both : (p | q); }
-        CLADON_INLINE void merge(Word* o, const Word* x, const Word* y, int width) { for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h) at(o[k], h) = join(at(x[k], h), at(y[k], h)); }
+        CLADON_INLINE int total(const M& x) { uint64_t s = 0; for (int j = 0; j < N; ++j) s += x[j]; return (int)s; }
+        CLADON_INLINE M present(const M& x) { return (x + USED) & FLAG; }
+        CLADON_INLINE M join(const M& p, const M& q) {
+            const M both = p & q, guard = present(both);
+            const M nonempty = guard - (guard >> S);
+            return both | ((p | q) & ~nonempty);
+        }
+        CLADON_INLINE M count(const M& p_in) {
+            M p = p_in;
+            if constexpr (std::is_same_v<X, Packed>) {
+                for (int i = 0; i < N; ++i) p[i] = std::popcount((uint64_t)p[i]);
+                return p;
+            } else {
+                M out{};
+                for (int i = 0; i < DIGITS; ++i) out += (p >> (i * STEP + S)) & 1;
+                return out;
+            }
+        }
+        CLADON_INLINE void merge(Word* o, const Word* x, const Word* y, int width) {
+            for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h) at(o[k], h) = join(at(x[k], h), at(y[k], h));
+        }
+        CLADON_INLINE int insertion(const Word* x, const Word* left, const Word* right, int width) {
+            M missing{};
+            for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h)
+                missing += count(present(at(x[k], h) & join(at(left[k], h), at(right[k], h))) ^ FLAG);
+            return total(missing);
+        }
         CLADON_INLINE int conflicts(const Word* x, const Word* y, int width) {
             M n{};
-            for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h) n -= (M)((at(x[k], h) & at(y[k], h)) == 0);
+            for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h) n += count(present(at(x[k], h) & at(y[k], h)) ^ FLAG);
             return total(n);
         }
-        CLADON_INLINE void seen(Word* o, const Word* x, const Word* y, int width) {
-            for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h) at(o[k], h) = y ? at(x[k], h) | at(y[k], h) : at(x[k], h) & (M)(at(x[k], h) != ANY);
+        CLADON_INLINE void unite(Word* o, const Word* x, const Word* y, int width) {
+            for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h) at(o[k], h) = at(x[k], h) | at(y[k], h);
         }
-        CLADON_INLINE void match(Lanes* o, const Word* x, const Word* y, int width) { for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h) at(o[k], h) = (M)((at(x[k], h) & at(y[k], h)) != 0); }
-        CLADON_INLINE void reach(const Word* x, const Word* above, const Word* inside, const Lanes* home, int, int classes, const int* from, Lanes*, int* saved, int* lost) {
+        CLADON_INLINE void match(Lanes* o, const Word* x, const Word* y, int width) {
+            for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h) at(o[k], h) = present(at(x[k], h) & at(y[k], h));
+        }
+        template<bool Changing = false> CLADON_INLINE void reach(const Word* x, const Word* edge, const Word* above, const Word* original, const Lanes* home, int, int classes, const int* from, Lanes*, int* saved, int* lost) {
             for (int r = 0; r < classes; ++r) {
                 M p{}, q{};
                 for (int k = from[r]; k < from[r + 1]; ++k) for (int h = 0; h < H; ++h) {
-                    const M can = (M)((at(x[k], h) & (at(above[k], h) | at(inside[k], h))) != 0);
-                    p -= can & ~at(home[k], h);
-                    q -= at(home[k], h) & ~can;
+                    M can = present(at(x[k], h) & at(edge[k], h));
+                    if constexpr (Changing) can |= at(home[k], h) & present(at(above[k], h) ^ at(original[k], h));
+                    p += count(can & ~at(home[k], h));
+                    q += count(at(home[k], h) & ~can);
                 }
                 saved[r] = total(p); lost[r] = total(q);
+            }
+        }
+        CLADON_INLINE void score(const Word* x, const Word* edge, const Lanes* home, int, int classes, const int* from, Lanes*, int* gain, int* diff) {
+            for (int r = 0; r < classes; ++r) {
+                M p{}, q{};
+                for (int k = from[r]; k < from[r + 1]; ++k) for (int h = 0; h < H; ++h) {
+                    const M now = present(at(x[k], h) & at(edge[k], h)), changed = now ^ at(home[k], h);
+                    q += count(changed); p += count(now & changed);
+                }
+                diff[r] = total(q); gain[r] = (int)(2LL * total(p) - diff[r]);
             }
         }
         CLADON_INLINE void cross(Word* out, const Word* x, const Word* above, const Word* next, const Word* behind, const Lanes* home, int, int classes, const int* from, Lanes*, int* gain, int* diff) {
             for (int r = 0; r < classes; ++r) {
                 M p{}, q{};
                 for (int k = from[r]; k < from[r + 1]; ++k) for (int h = 0; h < H; ++h) {
-                    const M v = join(at(above[k], h), at(next[k], h)), w = at(behind[k], h), u = at(x[k], h), both = v & w;
+                    const M v = join(at(above[k], h), at(next[k], h));
                     at(out[k], h) = v;
-                    const M now = (M)((u & (both != 0 ? both : (v | w))) != 0), changed = now ^ at(home[k], h);
-                    q -= changed;
-                    p -= now & changed;
+                    const M now = present(at(x[k], h) & join(v, at(behind[k], h))), changed = now ^ at(home[k], h);
+                    q += count(changed); p += count(now & changed);
                 }
-                diff[r] = total(q); gain[r] = 2 * total(p) - diff[r];
+                diff[r] = total(q); gain[r] = (int)(2LL * total(p) - diff[r]);
             }
         }
     };
@@ -168,11 +266,56 @@ template<int S> struct Fitch {
     vector<uint8_t> group;                            // rate class of each of them in the present order
     int classes = 1;
     array<int, RATES + 1> from{};                     // where every class starts, in groups of sites
-    AlignedArray<Word> leaves, f, found;              // of the taxa; of every directed edge: Fitch sets, and states seen among the taxa behind it
+    AlignedArray<Word> leaves;
+    WorkSpace local;
+    WorkSpace& scratch;
+    Word *f = nullptr, *profile = nullptr;
     vector<int> taxa;                                 // taxa behind every directed edge
     vector<const Word*> msg;
 
-    explicit Fitch(const Data<S>& a0) : a(a0), n(a.n) {
+    // Root at edge zero. Each entered internal vertex owns the two edges
+    // below it; a depth-first subtree occupies [first[edge], end).
+    struct Region { int edge, end; array<int, 2> below; };
+    vector<int> first;
+    vector<Region> regions;
+    Word* at(int k, int field) const { return profile + (3 * (size_t)k + field) * width; }
+    void catalogue() {
+        first.assign(2 * g.E, -1);
+        regions.clear(); regions.reserve(g.n - 2);
+        vector<int> stack{0, 1};
+        while (!stack.empty()) {
+            const int d = stack.back(); stack.pop_back();
+            if (g.src[d] < n) continue;
+            first[d] = (int)regions.size();
+            regions.push_back({d, first[d] + taxa[d] - 1, g.child[d]});
+            for (int z : g.child[d]) stack.push_back(z);
+        }
+    }
+
+    // A search restricted to changed placements needs neither the scores of
+    // unchanged edges nor their states in the upper bound for that region.
+    vector<int> many;
+    void select_edges(const uint8_t* keep) {
+        many.assign(regions.size(), 0);
+        for (int k = (int)regions.size(); k-- > 0;) {
+            Word* out = at(k, 0);
+            auto include = [&](const Word* w, int count) {
+                if (many[k] == 0) std::memcpy(out, w, width * sizeof(Word));
+                else for (int j = 0; j < width; ++j) {
+                    if constexpr (S <= 4) for (int i = 0; i < S; ++i) for (int l = 0; l < 8; ++l) out[j][i].v[l] |= w[j][i].v[l];
+                    else for (int l = 0; l < 8; ++l) out[j].v[l] |= w[j].v[l];
+                }
+                many[k] += count;
+            };
+            for (int i = 0; i < 2; ++i) {
+                const int z = regions[k].below[i], p = first[z];
+                if (keep[z]) include(at(k, i + 1), 1);
+                if (p >= 0 && many[p]) include(at(p, 0), many[p]);
+            }
+        }
+    }
+
+    explicit Fitch(const Data<S>& a0, WorkSpace* pool = nullptr) : a(a0), n(a.n), scratch(pool ? *pool : local) {
         for (int s = 0; s < a.p; ++s) {
             array<int, S> c{}; uint32_t common = Data<S>::full;
             for (int i = 0; i < n; ++i) {
@@ -187,7 +330,16 @@ template<int S> struct Fitch {
         arrange(nullptr);
     }
 
-    void release() { leaves.clear(); f.clear(); found.clear(); width = 0; }
+    // The next sweep begins with arrange(), which reconstructs these
+    // tables from the observations and current rate assignments. Pass
+    // their actual byte count to the next user of the same memory.
+    size_t release() {
+        const size_t space = leaves.room * sizeof(Word) + scratch.bytes.room;
+        leaves.clear(); scratch.clear();
+        f = profile = nullptr;
+        many.clear(); regions.clear(); first.clear(); width = 0;
+        return space;
+    }
 
     // Brings the sites of every rate class together. modal: class of every pattern (none: all alike).
     void arrange(const uint8_t* modal) {
@@ -206,8 +358,6 @@ template<int S> struct Fitch {
         vector<int> at((size_t)width * SITES, -1);    // pattern at every place
         for (int j = 0; j < used; ++j) at[next[group[j]]++] = informative[j];
         leaves.size((size_t)n * width);
-        f.size((size_t)2 * (2 * n - 3) * width);
-        found.size((size_t)2 * (2 * n - 3) * width);
 #ifdef _OPENMP
         #pragma omp parallel for schedule(static)
 #endif
@@ -220,11 +370,19 @@ template<int S> struct Fitch {
     }
 
     template<class X> CLADON_INLINE void both_ways_impl(Fitch& q) {
+        // A terminal direction refers to its row in leaves; each of the
+        // n - 2 internal vertices has exactly three other directions.
+        // Three messages, one regional union and two child joins for
+        // every internal vertex. No separate observed-state directions.
+        const size_t inside = (size_t)(q.n - 2) * q.width;
+        q.f = q.scratch.template begin<Word>(6 * inside);
+        q.profile = q.f + 3 * inside;
+        Word* next = q.f;
         for (int d : q.g.order) {
             const int u = q.g.src[d];
             if (u < q.n) { q.msg[d] = q.leaves.get() + (size_t)u * q.width; continue; }
             const auto [x, y] = q.g.child[d];
-            Word* o = q.f.get() + (size_t)d * q.width;
+            Word* o = next; next += q.width;
             Sets::template Kernel<X>::merge(o, q.msg[x], q.msg[y], q.width);
             q.msg[d] = o;
         }
@@ -238,10 +396,19 @@ template<int S> struct Fitch {
         return sum;
     }
     template<class X> CLADON_INLINE void seen_impl(Fitch& q) {
-        for (int d : q.g.order) {
-            const bool tip = q.g.src[d] < q.n;
-            const Word* x = tip ? q.msg[d] : q.found.get() + (size_t)q.g.child[d][0] * q.width;
-            Sets::template Kernel<X>::seen(q.found.get() + (size_t)d * q.width, x, tip ? nullptr : q.found.get() + (size_t)q.g.child[d][1] * q.width, q.width);
+        using K = typename Sets::template Kernel<X>;
+        // Each edge has the Fitch set of a hypothetical join there. Store the
+        // sitewise union over all such sets in each descendant region. Wherever
+        // a state is absent from the union, no candidate in it can use it.
+        for (int k = (int)q.regions.size(); k-- > 0;) {
+            const auto below = q.regions[k].below;
+            for (int i = 0; i < 2; ++i) {
+                const int z = below[i];
+                K::merge(q.at(k, i + 1), q.msg[z], q.msg[z ^ 1], q.width);
+            }
+            Word* both = q.at(k, 0);
+            K::unite(both, q.at(k, 1), q.at(k, 2), q.width);
+            for (int z : below) if (q.first[z] >= 0) K::unite(both, both, q.at(q.first[z], 0), q.width);
         }
     }
     template<class X> CLADON_INLINE void merge_impl(Word* o, const Word* x, const Word* y, int width) { Sets::template Kernel<X>::merge(o, x, y, width); }
@@ -260,10 +427,11 @@ template<int S> struct Fitch {
 
     void refresh(const Tree& t) { g.reset(t); both_ways(*this); }
     int length() const { return length(*this); }
-    // Fills in found and taxa for the current tree. Taxa without an observed state at a site add nothing there.
+    // Count the descendants and form the regional midpoint unions.
     void survey() {
         taxa.assign(2 * g.E, 1);
         for (int d : g.order) if (g.src[d] >= n) taxa[d] = taxa[g.child[d][0]] + taxa[g.child[d][1]];
+        catalogue();
         seen(*this);
     }
 };
@@ -276,6 +444,7 @@ template<int S> struct ParsimonyKernels {
     struct Arena {
         struct Item { int y, level; const Word* above; };
         vector<Item> stack;
+        const uint8_t *wanted = nullptr, *touched = nullptr;
         std::deque<AlignedArray<Word>> level;                 // state sets of everything outside the current subtree, by depth
         AlignedArray<Lanes> home, tmp;                        // sites without a change on the moved branch today
         Word* at(int k, int width) { while ((int)level.size() <= k) level.emplace_back(); level[k].size(width); return level[k].get(); }
@@ -286,7 +455,7 @@ template<int S> struct ParsimonyKernels {
     struct Bound { int saved[RATES], lost[RATES]; };
 
     // Calls emit for every edge outside subtree d, except in parts of the tree that skip(y, bound) turns down: the edges behind y. bound()
-    // is computed on demand. It holds because the state set of an edge has only states from the near side of the part or from the taxa in it.
+    // is computed on demand from the attainable midpoint states in that region.
     template<class X, class Skip, class Emit>
     CLADON_INLINE void scan_impl(const Fitch<S>& f, int d, Arena& mem, Skip& skip, Emit& emit) {
         using K = typename Sets::template Kernel<X>;
@@ -306,46 +475,208 @@ template<int S> struct ParsimonyKernels {
             const int y = item.y, depth = item.level;
             const Word* const above = item.above;
             mem.stack.pop_back();
-            if (g.src[y] < g.n) continue;
-            const auto bound = [&]() __attribute__((always_inline)) {
-                Bound most{};
-                K::reach(x, above, f.found.get() + (size_t)y * W, home, W, classes, f.from.data(), tmp, most.saved, most.lost);
-                return most;
-            };
-            if (skip(y, bound)) continue;
+            if (g.src[y] < g.n || (mem.wanted && !mem.touched[y])) continue;
+            // No further message can change after the arriving set is restored:
+            // every remaining join has exactly the same two operands. Walk that
+            // region directly, retaining the same candidate and pruning rules.
+            const int first = f.first[y];
+            if (first >= 0 && !std::memcmp(above, f.msg[y ^ 1], (size_t)(S <= 4 ? W : f.from[classes]) * sizeof(Word))) {
+                const int end = f.regions[first].end;
+                for (int k = first; k < end;) {
+                    const auto& a = f.regions[k];
+                    if (mem.wanted && !f.many[k]) { k = a.end; continue; }
+                    const Word* edge = f.at(k, 0);
+                    const auto limit = [&]() __attribute__((always_inline)) {
+                        Bound best{};
+                        K::reach(x, edge, nullptr, nullptr, home, W, classes, f.from.data(), tmp, best.saved, best.lost);
+                        return best;
+                    };
+                    if ((!mem.wanted || f.many[k] > 1) && skip(a.edge, limit)) { k = a.end; continue; }
+                    for (int j = 0; j < 2; ++j) {
+                        if (mem.wanted && !mem.wanted[a.below[j]]) continue;
+                        Hit hit{a.below[j], a.edge, {}, {}};
+                        K::score(x, f.at(k, j + 1), home, W, classes, f.from.data(), tmp, hit.gain, hit.diff);
+                        emit(hit);
+                    }
+                    ++k;
+                }
+                continue;
+            }
+            // At a mismatching site, removal saves one change. Every optimum
+            // after removal extends to an optimum of the original tree by
+            // paying at most one change to restore d. Hence a new match must
+            // already occur in the original midpoint union. At matching sites
+            // count a loss only when the incoming state set is unchanged.
+            if (first >= 0) {
+                const auto bound = [&]() __attribute__((always_inline)) {
+                    Bound most{};
+                    K::template reach<true>(x, f.at(first, 0), above, f.msg[y ^ 1], home, W, classes, f.from.data(), tmp, most.saved, most.lost);
+                    return most;
+                };
+                if (skip(y, bound)) continue;
+            }
             const auto kids = g.child[y];
             for (int i = 0; i < 2; ++i) {
                 const int z = kids[i];
+                if (mem.wanted && !mem.wanted[z] && !mem.touched[z]) continue;
                 Word* out = mem.at(2 * depth + i, W);
-                Hit hit{z, y, {}, {}};
-                K::cross(out, x, above, f.msg[kids[1 - i]], f.msg[z], home, W, classes, f.from.data(), tmp, hit.gain, hit.diff);
-                emit(hit);
+                if (mem.wanted && !mem.wanted[z]) K::merge(out, above, f.msg[kids[1 - i]], W);
+                else {
+                    Hit hit{z, y, {}, {}};
+                    K::cross(out, x, above, f.msg[kids[1 - i]], f.msg[z], home, W, classes, f.from.data(), tmp, hit.gain, hit.diff);
+                    emit(hit);
+                }
                 if (g.src[z] >= g.n) mem.stack.push_back({z, depth + 1, out});
             }
         }
     }
+    template<class Skip, class Emit> CLADON_POPCNT void scan_packed(const Fitch<S>& f, int d, Arena& mem, Skip& skip, Emit& emit) { scan_impl<Packed>(f, d, mem, skip, emit); }
     template<class Skip, class Emit> CLADON_ZMM void scan_zmm(const Fitch<S>& f, int d, Arena& mem, Skip& skip, Emit& emit) { scan_impl<Full>(f, d, mem, skip, emit); }
     template<class Skip, class Emit> CLADON_YMM void scan_ymm(const Fitch<S>& f, int d, Arena& mem, Skip& skip, Emit& emit) { scan_impl<Half>(f, d, mem, skip, emit); }
     template<class Skip, class Emit> static void scan(const Fitch<S>& f, int d, Arena& mem, Skip&& skip, Emit&& emit) {
-        if (zmm_cpu()) scan_zmm(f, d, mem, skip, emit); else if (ymm_cpu()) scan_ymm(f, d, mem, skip, emit); else scan_impl<Half>(f, d, mem, skip, emit);
+        if (packed_cpu()) scan_packed(f, d, mem, skip, emit); else if (zmm_cpu()) scan_zmm(f, d, mem, skip, emit); else if (ymm_cpu()) scan_ymm(f, d, mem, skip, emit); else scan_impl<Half>(f, d, mem, skip, emit);
     }
 
-    // Edge in [from, to) that x costs least on; ties go to the lower number.
+    // Edge that costs least at insertion. On ties choose the lower edge id.
     struct Place { int cost, edge; };
-    template<class X> CLADON_INLINE Place cheapest_impl(const Word* mid, const Word* x, int from, int to, int width) {
-        Place best{std::numeric_limits<int>::max(), from};
-        for (int e = from; e < to; ++e) {
-            const int cost = Sets::template Kernel<X>::conflicts(mid + (size_t)e * width, x, width);
-            if (cost < best.cost) best = {cost, e};
+    // A depth-first sequence of edges is stable under insertion: one edge
+    // becomes three consecutive edges. Keep intervals of that sequence
+    // in one cache line of edge ids each. Their midpoint unions give exact
+    // lower bounds; every edge in an admissible interval is scored.
+    struct Growth {
+        static constexpr int capacity = alignof(Word) / sizeof(int);
+        // After splitting, each group has at least capacity/2 entries;
+        // at most the initial group can have fewer. Preallocate its unions.
+        struct Group { array<int, capacity> edges; int size = 0, least = 0; bool dirty = false; };
+        const int width;
+        const vector<Word*>& direction;
+        AlignedArray<Word> joined;
+        vector<int> which, todo;
+        vector<uint8_t> right;
+        vector<Group> groups;
+        AlignedArray<Word> tree;
+        Growth(int n, int w, const vector<Word*>& d) : width(w), direction(d), joined(w), which(2 * n - 3), right(2 * n - 3), groups(1),
+            tree((size_t)(1 + (2 * n - 3) / (capacity / 2)) * w) {
+            // Root at tip zero. If the first endpoint of e is nearer the
+            // root, e becomes (e, pendant, new); otherwise reverse it.
+            right[0] = 1;
+            groups[0].edges = {0, 1, 2}; groups[0].size = 3; touch(0);
         }
-        return best;
-    }
-    CLADON_ZMM Place cheapest_zmm(const Word* mid, const Word* x, int from, int to, int width) { return cheapest_impl<Full>(mid, x, from, to, width); }
-    CLADON_YMM Place cheapest_ymm(const Word* mid, const Word* x, int from, int to, int width) { return cheapest_impl<Half>(mid, x, from, to, width); }
-    static Place cheapest(const Word* mid, const Word* x, int from, int to, int width) {
-        return zmm_cpu() ? cheapest_zmm(mid, x, from, to, width) : ymm_cpu() ? cheapest_ymm(mid, x, from, to, width) : cheapest_impl<Half>(mid, x, from, to, width);
-    }
+        const Word* entry(int e) {
+            Fitch<S>::merge(joined.get(), direction[2 * e], direction[2 * e + 1], width);
+            return joined.get();
+        }
+        Word* cover(int i) const { return tree.get() + (size_t)i * width; }
+        void touch(int e) {
+            const int i = which[e];
+            if (!groups[i].dirty) { groups[i].dirty = true; todo.push_back(i); }
+        }
+        void split(int e, int f, int h) {
+            const int i = which[e], n = groups[i].size + 2;
+            array<int, capacity + 2> row;
+            int k = 0;
+            for (int j = 0; j < n - 2; ++j) {
+                int u = groups[i].edges[j];
+                if (u == e) {
+                    row[k++] = right[e] ? e : f;
+                    row[k++] = h;
+                    u = right[e] ? f : e;
+                }
+                row[k++] = u;
+            }
+            right[f] = right[e]; right[h] = 1;
+            auto assign = [&](int dst, int from, int to) {
+                auto& r = groups[dst]; r.size = to - from;
+                std::copy(row.begin() + from, row.begin() + to, r.edges.begin());
+                for (int j = from; j < to; ++j) which[row[j]] = dst;
+                touch(row[from]);
+            };
+            if (n <= capacity) assign(i, 0, n);
+            else {
+                assign(i, 0, n / 2);
+                groups.emplace_back();
+                assign((int)groups.size() - 1, n / 2, n);
+            }
+        }
+        void rebuild() {
+            const size_t bytes = width * sizeof(Word);
+            for (int i : todo) {
+                auto& v = groups[i]; v.dirty = false;
+                unsigned char* p = reinterpret_cast<unsigned char*>(cover(i));
+                v.least = v.edges[0]; std::memcpy(p, entry(v.least), bytes);
+                for (int j = 1; j < v.size; ++j) {
+                    v.least = std::min(v.least, v.edges[j]);
+                    const auto* row = reinterpret_cast<const unsigned char*>(entry(v.edges[j]));
+                    for (size_t k = 0; k < bytes; ++k) p[k] |= row[k];
+                }
+            }
+            todo.clear();
+        }
+        static bool ahead(Place a, Place b) { return a.cost != b.cost ? a.cost < b.cost : a.edge < b.edge; }
+        vector<int> cost;
+        template<class X> CLADON_INLINE Place nearest_range(Growth& q, const Word* x, int first, int last, int seed) {
+            using K = typename Sets::template Kernel<X>;
+            if (seed < 0) {
+                Place pick{std::numeric_limits<int>::max(), std::numeric_limits<int>::max()};
+                for (int i = first; i < last; ++i) {
+                    q.cost[i] = K::conflicts(q.cover(i), x, q.width);
+                    if (ahead({q.cost[i], i}, pick)) pick = {q.cost[i], i};
+                }
+                return pick;
+            }
+            Place best{std::numeric_limits<int>::max(), std::numeric_limits<int>::max()};
+            auto refine = [&](int i) __attribute__((always_inline)) {
+                const auto& v = q.groups[i];
+                if (!ahead({q.cost[i], v.least}, best)) return;
+                for (int j = 0; j < v.size; ++j) {
+                    const int z = v.edges[j];
+                    const Place p{K::insertion(x, q.direction[2 * z], q.direction[2 * z + 1], q.width), z};
+                    if (ahead(p, best)) best = p;
+                }
+            };
+            refine(seed);
+            for (int i = first; i < last; ++i) if (i != seed) refine(i);
+            return best;
+        }
+        CLADON_POPCNT Place choose_packed(Growth& q, const Word* x, int a, int b, int s) { return nearest_range<Packed>(q, x, a, b, s); }
+        CLADON_ZMM Place choose_zmm(Growth& q, const Word* x, int a, int b, int s) { return nearest_range<Full>(q, x, a, b, s); }
+        CLADON_YMM Place choose_ymm(Growth& q, const Word* x, int a, int b, int s) { return nearest_range<Half>(q, x, a, b, s); }
+        static Place choose_base(Growth& q, const Word* x, int a, int b, int s) { return nearest_range<Half>(q, x, a, b, s); }
+        Place nearest(const Word* x, [[maybe_unused]] int count) {
+            rebuild(); cost.resize(groups.size());
+            Place best{std::numeric_limits<int>::max(), std::numeric_limits<int>::max()}, seed = best;
+            const auto run = packed_cpu() ? choose_packed : zmm_cpu() ? choose_zmm : ymm_cpu() ? choose_ymm : choose_base;
+#ifdef _OPENMP
+            #pragma omp parallel if ((size_t)count * width * S > 32768)
+#endif
+            {
+                const size_t id = worker();
+#ifdef _OPENMP
+                const size_t nt = omp_get_num_threads();
+#else
+                const size_t nt = 1;
+#endif
+                const int begin = (int)(id * groups.size() / nt), end = (int)((id + 1) * groups.size() / nt);
+                const auto s = run(*this, x, begin, end, -1);
+#ifdef _OPENMP
+                #pragma omp critical
+#endif
+                if (ahead(s, seed)) seed = s;
+#ifdef _OPENMP
+                #pragma omp barrier
+#endif
+                const auto p = run(*this, x, begin, end, seed.edge);
+#ifdef _OPENMP
+                #pragma omp critical
+#endif
+                if (ahead(p, best)) best = p;
+            }
+            return best;
+        }
+    };
 };
+
+#undef CLADON_POPCNT
 
 } // namespace pathml
 } // namespace cladon
