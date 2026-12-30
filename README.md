@@ -75,12 +75,11 @@ Full release notes and historical benchmark tables live in [CHANGELOG.md](CHANGE
 
 ```bibtex
 @software{tarashansky2026cladon,
-  author  = {Tarashansky, Alexander},
+  author  = {Tarashansky, Alexander and {OpenEvidence}},
   title   = {CLADON: Structure-Aware Multiple Sequence Alignment and Phylogenetic Tree Inference},
   year    = {2026},
-  version = {1.20.0},
   url     = {https://github.com/openevidence/cladon},
-  license = {MIT}
+  note    = {Corresponding author: OpenEvidence}
 }
 ```
 
