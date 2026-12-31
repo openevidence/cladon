@@ -63,7 +63,7 @@ jobs:
           path: wheelhouse/*.whl
 
   publish:
-    if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v'))
     needs: [build_sdist, build_wheels]
     runs-on: ubuntu-latest
     environment: pypi
