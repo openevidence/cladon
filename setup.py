@@ -41,7 +41,9 @@ def _find_cxx() -> str:
 
 def _macos_omp_flags() -> list[str]:
     """Locate Homebrew libomp headers/library on macOS for multi-core OpenMP wheels."""
-    for prefix in ("/opt/homebrew/opt/libomp", "/usr/local/opt/libomp"):
+    for prefix in (os.environ.get("LIBOMP_PREFIX", ""), "/opt/homebrew/opt/libomp", "/usr/local/opt/libomp"):
+        if not prefix:
+            continue
         inc = Path(prefix) / "include"
         lib = Path(prefix) / "lib"
         if (inc / "omp.h").exists() and lib.exists():
@@ -78,7 +80,7 @@ def _compile_native(native_dir: Path, out_lib: Path) -> None:
         if p2.returncode != 0:
             raise RuntimeError(f"Failed to compile libcladon_native:\n{p2.stderr}")
     else:
-        cmd_omp = [cxx, *base_flags, "-fopenmp", str(src), "-ldl", "-o", str(out_lib)]
+        cmd_omp = [cxx, *base_flags, "-Wl,-s", "-fopenmp", str(src), "-ldl", "-o", str(out_lib)]
         p = subprocess.run(cmd_omp, capture_output=True, text=True)
         if p.returncode != 0:
             cmd_plain = [cxx, *base_flags, str(src), "-ldl", "-o", str(out_lib)]
@@ -105,6 +107,11 @@ def _tree_library_name(pkg_dir: Path) -> str:
 class BuildPyWithNative(_build_py):
     def run(self) -> None:
         super().run()
+        # The protein encoder is fetched on first use, and compiled GPU code runs on Linux only.
+        data = Path(self.build_lib) / "cladon" / "data"
+        for left_out in ("*.pt",) if platform.system() == "Linux" else ("*.pt", "*.fatbin"):
+            for f in data.glob(left_out):
+                f.unlink()
         ext = ".dylib" if platform.system() == "Darwin" else ".so"
         pkg_dir = Path(__file__).resolve().parent / "src" / "cladon"
         native_dir = pkg_dir / "_native"
@@ -125,7 +132,7 @@ class BuildPyWithNative(_build_py):
                         pass
             tree_out = build_native_dir / tree_name
             cxx = _find_cxx()
-            t_flags = ["-O3", "-std=c++20", "-ffp-contract=off", "-shared", "-fPIC", "-Wl,-Bsymbolic", "-DCLADON_CUDA", f"-I{native_dir}"]
+            t_flags = ["-O3", "-std=c++20", "-ffp-contract=off", "-shared", "-fPIC", "-Wl,-Bsymbolic", "-Wl,-s", "-DCLADON_CUDA", f"-I{native_dir}"]
             if platform.machine().lower() in ("x86_64", "amd64"):
                 t_flags.append("-march=native" if os.environ.get("CLADON_NATIVE", "0") == "1" else "-march=x86-64")
             srcs = [str(native_dir / "cladon_native.cpp"), str(native_dir / "cladon_phylo_cuda_driver.cpp")]

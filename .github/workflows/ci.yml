@@ -26,6 +26,7 @@ jobs:
           OMP_NUM_THREADS: "2"
           OPENBLAS_NUM_THREADS: "1"
           MKL_NUM_THREADS: "1"
+          CLADON_WEIGHTS_PATH: ${{ github.workspace }}/src/cladon/data/cladon_esm35.pt
           SHARD: ${{ matrix.shard }}
         run: |
           python - <<'PY'

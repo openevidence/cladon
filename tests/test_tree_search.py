@@ -140,11 +140,10 @@ for seed in range(40):
     assert len(here) > 1000 and here == plain
 
 
-def test_an_alignment_without_columns_gives_a_star():
-    for n in (3, 6):
-        tree = cladon.Cladon(device="cpp_lite").infer_tree([(f"t{i}", "") for i in range(n)], alphabet="dna")
-        assert tree.newick.count("(") == 1 and tree.newick.count(",") == n - 1
-        assert tree.stats["no_columns"] == 1
+def test_an_alignment_without_residues_is_refused():
+    for sequence in ("", "---"):
+        with pytest.raises(ValueError, match="no residues"):
+            cladon.infer_tree([(name, sequence) for name in "abcd"], alphabet="dna")
 
 
 SETUP = r"""
@@ -1176,19 +1175,20 @@ def test_file_inference_releases_parsed_sequences(tmp_path, monkeypatch):
     class Text(str):
         pass
 
-    path = tmp_path / "aligned.fa"
-    path.write_text(">a\nAACG\n>b\nACCG\n>c\nTGGA\n>d\nTTGA\n")
-    read = engine.parse_fasta
-    records = read(path)
+    path = tmp_path / "aligned.phy"
+    path.write_text("4 4\na AACG\nb ACCG\nc TGGA\nd TTGA\n")
+    read = engine.read_alignment_with_headers
+    records = read(path)[0]
     model = cladon.Cladon(device="cpu")
     expected = model.infer_tree(records, alphabet="dna")
     native = model.lib
     refs, live = [], []
 
     def inspect_rows(path):
-        rows = [(n, Text(s)) for n, s in read(path)]
+        rows, headers, fmt = read(path)
+        rows = [(n, Text(s)) for n, s in rows]
         refs.extend(weakref.ref(s) for _, s in rows)
-        return rows
+        return rows, headers, fmt
 
     class Probe:
         def __getattr__(self, name):
@@ -1198,7 +1198,7 @@ def test_file_inference_releases_parsed_sequences(tmp_path, monkeypatch):
             live.append(sum(ref() is not None for ref in refs))
             return native.cladon_infer_tree(*args)
 
-    monkeypatch.setattr(engine, "parse_fasta", inspect_rows)
+    monkeypatch.setattr(engine, "read_alignment_with_headers", inspect_rows)
     model.lib = Probe()
     actual = model.infer_tree(path, alphabet="dna")
     assert actual.newick == expected.newick and actual.loglik == expected.loglik

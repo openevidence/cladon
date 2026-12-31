@@ -42,7 +42,7 @@ def test_tree_fallback_is_for_resources_only(monkeypatch):
         code = 2
         calls = 0
 
-        def cladon_infer_tree(self, *args):
+        def cladon_infer_tree_quotient(self, *args):
             self.calls += 1
             return self.code
 
@@ -78,14 +78,17 @@ def test_install_after_first_inference(monkeypatch, tmp_path):
     def symbol():
         return SimpleNamespace(argtypes=[], restype=None)
 
-    fake = SimpleNamespace(cladon_infer_tree=symbol(), cladon_phylo_get_newick=symbol())
+    fake = SimpleNamespace(
+        cladon_infer_tree=symbol(), cladon_infer_tree_quotient=symbol(), cladon_infer_partitioned_tree=symbol(),
+        cladon_phylo_get_newick=symbol(),
+    )
     monkeypatch.setattr(engine, "ctypes", SimpleNamespace(CDLL=lambda _: fake))
     monkeypatch.setattr(engine, "_load_native", lambda: fake)
     assert engine._load_cuda_tree() is fake
 
 
 @pytest.mark.parametrize("portable", [False, True])
-def test_local_build_does_not_contract_tree_operations(monkeypatch, portable):
+def test_local_build_does_not_contract_tree_operations(monkeypatch, tmp_path, portable):
     """Use the same rounding order even where the compiler can emit FMA."""
     from types import SimpleNamespace
     from cladon import build_native
@@ -94,8 +97,10 @@ def test_local_build_does_not_contract_tree_operations(monkeypatch, portable):
 
     def record(cmd, **kwargs):
         commands.append(cmd)
+        open(cmd[cmd.index("-o") + 1], "w").close()
         return SimpleNamespace(returncode=0)
 
+    monkeypatch.setattr(build_native, "_writable_output_dir", lambda root: tmp_path)
     monkeypatch.setattr(build_native.platform, "system", lambda: "Linux")
     monkeypatch.setattr(build_native.platform, "machine", lambda: "x86_64")
     monkeypatch.setenv("CXX", "g++")

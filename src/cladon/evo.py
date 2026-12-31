@@ -2,7 +2,7 @@
 from __future__ import annotations
 import math
 import os
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
@@ -115,7 +115,11 @@ def _alignment_counts(aln: np.ndarray, states: int, weights: Optional[np.ndarray
 
 
 def get_protein_model_candidates(
-    ctmc: Dict[str, np.ndarray], aln_u8: np.ndarray, *, weights: Optional[np.ndarray] = None
+    ctmc: Dict[str, np.ndarray],
+    aln_u8: Optional[np.ndarray] = None,
+    *,
+    weights: Optional[np.ndarray] = None,
+    state_counts: Optional[np.ndarray] = None,
 ) -> List[Tuple[str, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
     """
     Build the canonical BIC candidate set of reversible protein models:
@@ -123,7 +127,11 @@ def get_protein_model_candidates(
     Each tuple is (name, n_extra_params, pi, ev, U, Uinv).
     Empirical +F frequencies add 19 free parameters in BIC.
     """
-    counts = _alignment_counts(aln_u8, 20, weights) + 0.5
+    if state_counts is not None:
+        counts = np.asarray(state_counts[:20], dtype=np.float64) + 0.5
+    else:
+        assert aln_u8 is not None
+        counts = _alignment_counts(aln_u8, 20, weights) + 0.5
     pi_emp = counts / counts.sum()
 
     candidates = []
@@ -148,13 +156,18 @@ def build_reversible_dna_gtr(
     rates6: Optional[np.ndarray] = None,
     *,
     weights: Optional[np.ndarray] = None,
+    state_counts: Optional[np.ndarray] = None,
+    rep_idx: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Build an exact unit-rate reversible 4x4 DNA/RNA GTR CTMC eigensystem (pi, ev, U, Uinv)
     directly from empirical base frequencies and (when aligned) empirical pair counts or explicit 6 GTR rates.
     """
     if aln_u8 is not None and aln_u8.size > 0:
-        counts = _alignment_counts(aln_u8, 4, weights) + 1.0
+        if state_counts is not None:
+            counts = np.asarray(state_counts[:4], dtype=np.float64) + 1.0
+        else:
+            counts = _alignment_counts(aln_u8, 4, weights) + 1.0
         pi = counts / counts.sum()
         if rates6 is not None:
             r = np.asarray(rates6, dtype=np.float64)
@@ -167,10 +180,11 @@ def build_reversible_dna_gtr(
             F = np.full((4, 4), 0.5, dtype=np.float64)
             step = max(1, N // 16)
             idx_list = list(range(0, N, step))
-            for a_i in range(len(idx_list)):
-                su = aln_u8[idx_list[a_i]]
-                for b_i in range(a_i + 1, len(idx_list)):
-                    sv = aln_u8[idx_list[b_i]]
+            sampled = [aln_u8[i, rep_idx] if rep_idx is not None else aln_u8[i] for i in idx_list]
+            for a_i in range(len(sampled)):
+                su = sampled[a_i]
+                for b_i in range(a_i + 1, len(sampled)):
+                    sv = sampled[b_i]
                     mask = (su < 4) & (sv < 4)
                     if not np.any(mask):
                         continue
@@ -261,3 +275,39 @@ def compute_ml_distance_matrix(
         fill = float(np.max(obs)) if obs.size > 0 else 1.0
         D[missing] = fill
     return D
+
+
+def fit_pair_distance(blocks: Sequence[Tuple[np.ndarray, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]]) -> Tuple[float, float]:
+    """Maximum-likelihood distance between two aligned sequences and its log likelihood. blocks: aligned state pairs as counts [S, S],
+    with the reversible model (pi, ev, U, Uinv) that each follows; site rates are exponentially distributed (Gamma, shape 1)."""
+    # Under a reversible model neither sequence comes first.
+    blocks = [(0.5 * (cnt + cnt.T), model) for cnt, model in blocks if cnt.sum() > 0]
+    shortest, longest = 1e-5, 4.5
+    if not blocks:
+        return shortest, 0.0
+
+    def value(log_t: float) -> float:
+        t, total = math.exp(log_t), 0.0
+        for cnt, (pi, ev, U, Uinv) in blocks:
+            P = np.maximum((U * (1.0 / (1.0 - t * ev))[None, :]) @ Uinv, 1e-15)
+            total += float((cnt * np.log(pi[:, None] * P)).sum())
+        return total
+
+    grid = np.linspace(math.log(shortest), math.log(longest), 64)
+    values = [value(x) for x in grid]
+    k = int(np.argmax(values))
+    lo, hi = float(grid[max(0, k - 1)]), float(grid[min(63, k + 1)])
+    golden = 0.5 * (math.sqrt(5.0) - 1.0)
+    a, b = hi - golden * (hi - lo), lo + golden * (hi - lo)
+    fa, fb = value(a), value(b)
+    while hi - lo > 1e-9:
+        if fa >= fb:
+            hi, b, fb = b, a, fa
+            a = hi - golden * (hi - lo)
+            fa = value(a)
+        else:
+            lo, a, fa = a, b, fb
+            b = lo + golden * (hi - lo)
+            fb = value(b)
+    best, x = max((values[k], float(grid[k])), (fa, a), (fb, b))
+    return math.exp(x), best

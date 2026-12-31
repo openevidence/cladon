@@ -274,8 +274,8 @@ int main() {
     for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) mod.R[i * 4 + j] = (i == j) ? 0.0 : 1.0;
     mod.alpha = 0.002;
     mod.rebuild();
-    UnrootedTree T = build_fitch_mp_tree(N, M, 4, aln.data());
     TreeSearch<4> search(data);
+    UnrootedTree T = search.start();
     auto fill = [&]() { search.engine.set(T, mod); const double ll = search.engine.posterior(); branch_supports(search.engine, T, ll, search.near_places(T, mod)); };
     fill();
     for (const auto& e : T.edges) {
@@ -298,44 +298,6 @@ int main() {
         subprocess.run([gxx, "-O2", "-std=c++20", "-fopenmp", f"-I{inc}", src, "-o", exe], check=True)
         out = subprocess.run([exe], capture_output=True, text=True, check=True)
         assert "OK_LOW_ALPHA_AND_R0" in out.stdout
-
-
-def test_incremental_fitch_dense_proof_cpp():
-    """Compile-time CLADON_INSERTION_PROOF verifies incremental midpoint-cached Fitch matches a
-    full dense refresh at EVERY single insertion step across DNA (N=60) and protein (N=80)."""
-    gxx = shutil.which("g++")
-    if gxx is None:
-        pytest.skip("g++ unavailable")
-    inc = os.path.join(os.path.dirname(cladon.__file__), "_native")
-    cpp = r"""
-#define CLADON_INSERTION_PROOF 1
-#include <cstdio>
-#include <random>
-#include <vector>
-#include "cladon_phylo_core.hpp"
-int main() {
-    for (auto [N, M, S] : std::vector<std::tuple<int,int,int>>{{60, 150, 4}, {80, 120, 20}}) {
-        std::mt19937_64 rng(8300 + N + S);
-        std::vector<uint8_t> aln((size_t)N * M);
-        std::vector<uint8_t> anc(M);
-        for (int c = 0; c < M; ++c) anc[c] = (uint8_t)(rng() % S);
-        for (int u = 0; u < N; ++u)
-            for (int c = 0; c < M; ++c)
-                aln[(size_t)u * M + c] = ((rng() % 100) < 25) ? (uint8_t)(rng() % S) : anc[c];
-        auto T = cladon::build_fitch_mp_tree(N, M, S, aln.data());
-        if ((int)T.edges.size() != 2 * N - 3) return 2;
-    }
-    std::printf("OK_INSERTION_PROOF\n");
-    return 0;
-}
-"""
-    with tempfile.TemporaryDirectory() as td:
-        src = os.path.join(td, "t_inc.cpp")
-        exe = os.path.join(td, "t_inc")
-        open(src, "w").write(cpp)
-        subprocess.run([gxx, "-O2", "-std=c++20", "-fopenmp", f"-I{inc}", src, "-o", exe], check=True)
-        out = subprocess.run([exe], capture_output=True, text=True, check=True)
-        assert "OK_INSERTION_PROOF" in out.stdout
 
 
 def test_pathml_1t_vs_4t_byte_identical_with_hoisted_batches():

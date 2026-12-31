@@ -6,7 +6,7 @@ https://github.com/user-attachments/assets/4937bf23-dbb5-40a0-aa81-c444e52279b3
 
 **CLADON aligns protein, DNA, RNA, and coding sequences and builds maximum-likelihood phylogenetic trees from one fast native engine with no dataset-specific tuning.**
 
-Everything ships inside `pip install cladon` for Linux and macOS (CPU and NVIDIA GPU `sm_80`–`sm_120`), with no PyTorch or CUDA toolkit needed at runtime.
+`pip install cladon` is all it takes on Linux and macOS (CPU and NVIDIA GPU `sm_80`–`sm_120`), with no PyTorch or CUDA toolkit needed at runtime. The first protein alignment downloads the 64 MB structure encoder once, checks it, and keeps it in `~/.cache/cladon`. On machines without a network, copy `cladon_esm35.pt` from the [weights release](https://github.com/openevidence/cladon/releases/tag/weights-esm35-v1) and set `CLADON_WEIGHTS_PATH` to it.
 
 ## Install and quick start
 
@@ -35,17 +35,20 @@ tree = infer_tree("aligned.fasta")
 ```bash
 cladon align family.fasta -o aligned.fasta [--alphabet auto|protein|dna|rna|codon]
 cladon add aligned.fasta new_seqs.fasta -o combined.fasta
-cladon tree aligned.fasta -o tree.nwk [--device auto|cpu|cuda] [--c20] [--indel]
+cladon tree aligned.fasta -o tree.nwk [--device auto|cpu|cuda] [--threads 16] [--c20] [--indel]
+cladon tree supermatrix.phy -p partitions.nex --outgroup OutgroupTaxon -o rooted.nwk
 cladon tree atlas.pbx -o clusters.nwk [--pbx-group-by cluster]
 cladon align genes.fasta --pbx-filter atlas.pbx -o aligned.fasta
 cladon run family.fasta --aln-out aligned.fasta --tree-out tree.nwk
-python3 benchmarks/reproduce_public.py
+python3 benchmarks/reproduce.py --quick
 ```
 
 **Practical tips:**
 
 - For RNA sequences written with `T` instead of `U`, pass `--alphabet rna` so CLADON uses its base-pair helix model instead of treating them as DNA.
 - For very long ribosomal RNAs (such as 16S) when speed matters more than base-pair covariation, pass `--alphabet dna` for faster sequence-only alignment.
+- Alignments read and write FASTA (plain or `.gz`), PHYLIP, NEXUS, Stockholm (with RNA consensus secondary structure), Clustal, A3M, and `-` stdin/stdout streams, with exact IUPAC ambiguity likelihoods, partitioned and codon-position models (`-p`, `--alphabet codon`), rooting (`--outgroup`, `--midpoint`), starting/constraint trees (`-t`, `-g`), and `--threads` control.
+- `--indel` and `--c20` cannot be combined with `-p`, `-t`, `-g`, or `--alphabet codon`; such a call stops with an error.
 - Passing a `.pbx` single-cell atlas to `cladon tree` clusters cell groups by gene-expression similarity using zero external dependencies (local path or HTTP URL), not by evolutionary ancestry.
 
 ## Headline results
@@ -68,8 +71,9 @@ For protein families, CLADON predicts local Foldseek 3Di structural states (van 
 
 - **CPU protein alignment speed vs. FAMSA 2:** Running ESM-2 35M and Pair-HMM on CPU trades runtime for remote-homology accuracy (e.g., 56 Balifam 1000 families take ~24 min on CPU vs. ~4 s for FAMSA 2, or ~4 min on an L4 GPU).
 - **GPU vs. multi-core CPU trees:** A single L4 GPU matches CPU trees identically and runs 1.1–2.1x faster than 8 CPU threads on 140–5,000 taxa, whereas 16 CPU vCPUs outperform a single L4 on 100,000-taxon DNA (139 s vs. 253 s) and use no VRAM.
-- **Same-period tandem repeats and null stars:** Equal-length unrelated tandem repeats cross the 1% homology cutoff in 4 of 120 sets (3.3%, 95% CI 1.3–8.3%); when `align_and_tree()` detects no significant homology, it returns an unresolved star tree (call `infer_tree()` directly to build a tree regardless).
-- **Polytomy-rich alignments, long RNAs, and `--c20`:** Shallow polytomy-rich alignments expand rival-support search runtime; local RNA base-pair folding adds compute on long RNAs (400-nt span in this release — use `--alphabet dna` when speed matters); and `--c20` site profiles depend on column order because 3Di states are predicted from sequence order.
+- **Relatedness call and null stars:** The call is made at a 1% level, but is wrong for about 3% of families of random proteins with natural amino-acid composition, and equal-length unrelated tandem repeats cross the 1% homology cutoff in 4 of 120 sets (3.3%, 95% CI 1.3–8.3%); when `align_and_tree()` detects no significant homology, it returns an unresolved star tree (pass the aligned sequences to `infer_tree()` as a file or list to build a tree regardless).
+- **Polytomy-rich alignments, long RNAs, and `--c20`:** Shallow polytomy-rich alignments expand rival-support search runtime; RNA folding covers base pairs at any distance, which adds compute on long RNAs (use `--alphabet dna` when speed matters); and `--c20` site profiles depend on column order because 3Di states are predicted from sequence order.
+- **Gaps as evidence (`--indel`):** Rearrangements to try are proposed from substitutions alone, so on alignments with many gaps the likelihood reached can depend on the starting tree.
 
 ## Citation and license
 
@@ -80,7 +84,9 @@ Full release notes live in [CHANGELOG.md](https://github.com/openevidence/cladon
   author  = {Tarashansky, Alexander and {OpenEvidence}},
   title   = {CLADON: Structure-Aware Multiple Sequence Alignment and Phylogenetic Tree Inference},
   year    = {2026},
+  version = {1.22.0},
   url     = {https://github.com/openevidence/cladon},
+  license = {MIT},
   note    = {Corresponding author: OpenEvidence}
 }
 ```

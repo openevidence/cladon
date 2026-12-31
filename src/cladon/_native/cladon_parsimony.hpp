@@ -15,6 +15,11 @@ struct Full { using B = Bits8; };
 // Vector population counts are an optional x86 instruction independent of AVX-512F.
 #if CLADON_X86
 #define CLADON_POPCNT __attribute__((target("avx512f,avx512dq,avx512bw,avx512vl,avx2,fma,popcnt,avx512vpopcntdq"))) static
+#define CLADON_POPCNT_INLINE __attribute__((target("avx512f,avx512dq,avx512bw,avx512vl,avx2,fma,popcnt,avx512vpopcntdq"))) inline static
+CLADON_POPCNT_INLINE void vpopcnt64_zmm(Bits8* x) {
+    const __m512i v = _mm512_load_si512(x);
+    _mm512_store_si512(x, _mm512_popcnt_epi64(v));
+}
 #else
 #define CLADON_POPCNT static
 #endif
@@ -33,10 +38,20 @@ template<int S> struct Planes {
     static constexpr int SITES = 512, GROUP = 64;              // of a word; sites that must be of one rate class
     struct alignas(64) Lanes { uint64_t v[8]; };
     using Word = array<Lanes, S>;
-    static void put(Word& w, int site, int state) { for (int s = 0; s < S; ++s) if (state == s || state >= S) w[s].v[site / 64] |= uint64_t(1) << (site % 64); }
-    static int observed(const Word& w) {
-        int n = 0;
-        for (int l = 0; l < 8; ++l) { uint64_t all = ~uint64_t(0); for (int s = 0; s < S; ++s) all &= w[s].v[l]; n += std::popcount(~all); }
+    static void put(Word& w, int site, int state) {
+        const uint32_t m = (S == 4 && state >= 16 && state < 32)
+            ? (uint32_t)(state & 15)
+            : (state < S ? (1u << state) : ((1u << S) - 1u));
+        for (int s = 0; s < S; ++s) if (m & (1u << s)) w[s].v[site / 64] |= uint64_t(1) << (site % 64);
+    }
+    // Observed sites of a word; lane l stands for 2^lsh[l] sites per bit.
+    static int64_t observed(const Word& w, const uint8_t* lsh = nullptr) {
+        int64_t n = 0;
+        for (int l = 0; l < 8; ++l) {
+            uint64_t all = ~uint64_t(0);
+            for (int s = 0; s < S; ++s) all &= w[s].v[l];
+            n += (int64_t)std::popcount(~all) << (lsh ? lsh[l] : 0);
+        }
         return n;
     }
     template<class X, bool Local = false> struct Kernel {
@@ -45,17 +60,30 @@ template<int S> struct Planes {
         CLADON_INLINE const B& at(const Lanes& x, int h) { return reinterpret_cast<const B*>(x.v)[h]; }
         CLADON_INLINE B& at(Lanes& x, int h) { return reinterpret_cast<B*>(x.v)[h]; }
         CLADON_INLINE void count(B& x) {                       // sites set in every lane
+#if CLADON_X86
+            if constexpr (std::is_same_v<X, Packed>) {
+                vpopcnt64_zmm(&x);
+                return;
+            }
+#else
             if constexpr (std::is_same_v<X, Packed>) {
                 for (int i = 0; i < N; ++i) x[i] = std::popcount((uint64_t)x[i]);
                 return;
             }
+#endif
             x -= (x >> 1) & 0x5555555555555555ULL;
             x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);
             x = (x + (x >> 4)) & 0x0f0f0f0f0f0f0f0fULL;
             x += x >> 8; x += x >> 16; x += x >> 32;
             x &= 0x7fULL;
         }
-        CLADON_INLINE int total(const B* x, int from, int to) { const uint64_t* v = reinterpret_cast<const uint64_t*>(x); uint64_t s = 0; for (int j = from; j < to; ++j) s += v[j]; return (int)s; }
+        CLADON_INLINE int total(const B* x, int from, int to, const uint8_t* lsh = nullptr) {
+            const uint64_t* v = reinterpret_cast<const uint64_t*>(x);
+            uint64_t s = 0;
+            if (lsh) { for (int j = from; j < to; ++j) s += v[j] << lsh[j]; }
+            else     { for (int j = from; j < to; ++j) s += v[j]; }
+            return (int)s;
+        }
         CLADON_INLINE void merge(Word* o, const Word* x, const Word* y, int width) {
             for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h) {
                 B ok{};
@@ -63,29 +91,63 @@ template<int S> struct Planes {
                 for (int s = 0; s < S; ++s) { const B p = at(x[k][s], h), q = at(y[k][s], h); at(o[k][s], h) = (p & q) | ((p | q) & ~ok); }
             }
         }
-        CLADON_INLINE int insertion(const Word* x, const Word* left, const Word* right, int width) {
-            B sum[H]{};
-            for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h) {
-                B any{}, exact{}, broad{};
-                for (int s = 0; s < S; ++s) {
-                    const B a = at(left[k][s], h), b = at(right[k][s], h), row = at(x[k][s], h);
-                    any |= a & b; exact |= a & b & row; broad |= (a | b) & row;
+        CLADON_INLINE int insertion(const Word* x, const Word* left, const Word* right, int width, const uint8_t* lsh = nullptr) {
+            if (!lsh) {
+                B sum[H]{};
+                for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h) {
+                    B any{}, exact{}, broad{};
+                    for (int s = 0; s < S; ++s) {
+                        const B a = at(left[k][s], h), b = at(right[k][s], h), row = at(x[k][s], h);
+                        any |= a & b; exact |= a & b & row; broad |= (a | b) & row;
+                    }
+                    B loss = ~(exact | (~any & broad));
+                    count(loss); sum[h] += loss;
                 }
-                B loss = ~(exact | (~any & broad));
-                count(loss); sum[h] += loss;
+                return total(sum, 0, 8);
             }
-            return total(sum, 0, 8);
+            uint64_t tot = 0;
+            for (int k = 0; k < width; ++k) {
+                B sum[H]{};
+                for (int h = 0; h < H; ++h) {
+                    B any{}, exact{}, broad{};
+                    for (int s = 0; s < S; ++s) {
+                        const B a = at(left[k][s], h), b = at(right[k][s], h), row = at(x[k][s], h);
+                        any |= a & b; exact |= a & b & row; broad |= (a | b) & row;
+                    }
+                    B loss = ~(exact | (~any & broad));
+                    count(loss); sum[h] = loss;
+                }
+                const uint64_t* sv = reinterpret_cast<const uint64_t*>(sum);
+                for (int j = 0; j < 8; ++j) tot += sv[j] << lsh[8 * k + j];
+            }
+            return (int)tot;
         }
-        CLADON_INLINE int conflicts(const Word* x, const Word* y, int width) {
-            B sum[H]{};
-            for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h) {
-                B ok{};
-                for (int s = 0; s < S; ++s) ok |= at(x[k][s], h) & at(y[k][s], h);
-                ok = ~ok;
-                count(ok);
-                sum[h] += ok;
+        CLADON_INLINE int conflicts(const Word* x, const Word* y, int width, const uint8_t* lsh = nullptr) {
+            if (!lsh) {
+                B sum[H]{};
+                for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h) {
+                    B ok{};
+                    for (int s = 0; s < S; ++s) ok |= at(x[k][s], h) & at(y[k][s], h);
+                    ok = ~ok;
+                    count(ok);
+                    sum[h] += ok;
+                }
+                return total(sum, 0, 8);
             }
-            return total(sum, 0, 8);
+            uint64_t tot = 0;
+            for (int k = 0; k < width; ++k) {
+                B sum[H]{};
+                for (int h = 0; h < H; ++h) {
+                    B ok{};
+                    for (int s = 0; s < S; ++s) ok |= at(x[k][s], h) & at(y[k][s], h);
+                    ok = ~ok;
+                    count(ok);
+                    sum[h] = ok;
+                }
+                const uint64_t* sv = reinterpret_cast<const uint64_t*>(sum);
+                for (int j = 0; j < 8; ++j) tot += sv[j] << lsh[8 * k + j];
+            }
+            return (int)tot;
         }
         CLADON_INLINE void unite(Word* o, const Word* x, const Word* y, int width) {
             for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h)
@@ -98,7 +160,7 @@ template<int S> struct Planes {
                 at(o[k], h) = ok;
             }
         }
-        template<bool Changing = false> CLADON_INLINE void reach(const Word* x, const Word* edge, const Word* above, const Word* original, const Lanes* home, int width, int classes, const int* from, Lanes* tmp, int* saved, int* lost) {
+        template<bool Changing = false> CLADON_INLINE void reach(const Word* x, const Word* edge, const Word* above, const Word* original, const Lanes* home, int width, int classes, const int* from, Lanes* tmp, int* saved, int* lost, const uint8_t* lsh = nullptr) {
             B *more = reinterpret_cast<B*>(tmp), *less = more + width * H;
             for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h) {
                 B can{}, altered{};
@@ -111,22 +173,87 @@ template<int S> struct Planes {
                 count(p); count(q);
                 more[k * H + h] = p; less[k * H + h] = q;
             }
-            for (int r = 0; r < classes; ++r) { saved[r] = total(more, from[r], from[r + 1]); lost[r] = total(less, from[r], from[r + 1]); }
+            for (int r = 0; r < classes; ++r) { saved[r] = total(more, from[r], from[r + 1], lsh); lost[r] = total(less, from[r], from[r + 1], lsh); }
         }
         // This incoming set is the original one. Every deeper joint set is then unchanged too.
-        CLADON_INLINE void score(const Word* x, const Word* edge, const Lanes* home, int width, int classes, const int* from, Lanes* tmp, int* gain, int* diff) {
+        CLADON_INLINE void score(const Word* x, const Word* edge, const Lanes* home, int width, int classes, const int* from, Lanes* tmp, int* gain, int* diff, const Word* other = nullptr, const uint8_t* lsh = nullptr) {
             B *more = reinterpret_cast<B*>(tmp), *less = more + width * H;
             for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h) {
                 B now{};
-                for (int s = 0; s < S; ++s) now |= at(x[k][s], h) & at(edge[k][s], h);
+                if (other) {
+                    for (int s = 0; s < S; ++s) now |= at(x[k][s], h) & (at(edge[k][s], h) | at(other[k][s], h));
+                } else {
+                    for (int s = 0; s < S; ++s) now |= at(x[k][s], h) & at(edge[k][s], h);
+                }
                 B changed = now ^ at(home[k], h), better = now & changed;
                 count(changed); count(better);
                 more[k * H + h] = better; less[k * H + h] = changed;
             }
-            for (int r = 0; r < classes; ++r) { diff[r] = total(less, from[r], from[r + 1]); gain[r] = 2 * total(more, from[r], from[r + 1]) - diff[r]; }
+            for (int r = 0; r < classes; ++r) { diff[r] = total(less, from[r], from[r + 1], lsh); gain[r] = (int)(2LL * total(more, from[r], from[r + 1], lsh) - diff[r]); }
+        }
+        template<class Hit>
+        CLADON_INLINE void score_pair(const Word* x, const Word* root, const Word* b0, const Word* b1,
+                                      const Lanes* home, int width, int classes, const int* from, Lanes* tmp,
+                                      Hit& h0, Hit& h1, const uint8_t* lsh = nullptr) {
+            B *m0 = reinterpret_cast<B*>(tmp), *l0 = m0 + width * H;
+            B *m1 = l0 + width * H, *l1 = m1 + width * H;
+            for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h) {
+                B n0{}, n1{};
+                for (int s = 0; s < S; ++s) {
+                    const B xv = at(x[k][s], h), rv = at(root[k][s], h);
+                    n0 |= xv & (rv | at(b0[k][s], h));
+                    n1 |= xv & (rv | at(b1[k][s], h));
+                }
+                const B hm = at(home[k], h);
+                B c0 = n0 ^ hm, g0 = n0 & c0;
+                B c1 = n1 ^ hm, g1 = n1 & c1;
+                count(c0); count(g0); count(c1); count(g1);
+                m0[k * H + h] = g0; l0[k * H + h] = c0;
+                m1[k * H + h] = g1; l1[k * H + h] = c1;
+            }
+            for (int r = 0; r < classes; ++r) {
+                h0.diff[r] = total(l0, from[r], from[r + 1], lsh); h0.gain[r] = (int)(2LL * total(m0, from[r], from[r + 1], lsh) - h0.diff[r]);
+                h1.diff[r] = total(l1, from[r], from[r + 1], lsh); h1.gain[r] = (int)(2LL * total(m1, from[r], from[r + 1], lsh) - h1.diff[r]);
+            }
+        }
+        template<class Hit>
+        CLADON_INLINE void siblings(Word* left, Word* right, const Word* x, const Word* above,
+                                    const Word* a, const Word* b, const Lanes* home,
+                                    int width, int classes, const int* from, Lanes* tmp, Hit& l, Hit& r, const uint8_t* lsh = nullptr) {
+            B *lm = reinterpret_cast<B*>(tmp), *ll = lm + width * H;
+            B *rm = ll + width * H, *rl = rm + width * H;
+            for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h) {
+                B both_l{}, both_r{};
+                for (int s = 0; s < S; ++s) {
+                    const B pv = at(above[k][s], h), av = at(a[k][s], h), bv = at(b[k][s], h);
+                    both_l |= pv & bv;
+                    both_r |= pv & av;
+                }
+                B ok_l{}, match_l{}, broad_l{}, ok_r{}, match_r{}, broad_r{};
+                for (int s = 0; s < S; ++s) {
+                    const B pv = at(above[k][s], h), av = at(a[k][s], h), bv = at(b[k][s], h), xv = at(x[k][s], h);
+                    const B u = (pv & bv) | ((pv | bv) & ~both_l);
+                    const B w = (pv & av) | ((pv | av) & ~both_r);
+                    if (left)  at(left[k][s], h)  = u;
+                    if (right) at(right[k][s], h) = w;
+                    ok_l |= u & av; match_l |= xv & u & av; broad_l |= xv & (u | av);
+                    ok_r |= w & bv; match_r |= xv & w & bv; broad_r |= xv & (w | bv);
+                }
+                const B old = at(home[k], h);
+                const B now_l = match_l | (~ok_l & broad_l), now_r = match_r | (~ok_r & broad_r);
+                B ch_l = now_l ^ old, bt_l = now_l & ch_l;
+                B ch_r = now_r ^ old, bt_r = now_r & ch_r;
+                count(ch_l); count(bt_l); count(ch_r); count(bt_r);
+                lm[k * H + h] = bt_l; ll[k * H + h] = ch_l;
+                rm[k * H + h] = bt_r; rl[k * H + h] = ch_r;
+            }
+            for (int c = 0; c < classes; ++c) {
+                l.diff[c] = total(ll, from[c], from[c + 1], lsh); l.gain[c] = (int)(2LL * total(lm, from[c], from[c + 1], lsh) - l.diff[c]);
+                r.diff[c] = total(rl, from[c], from[c + 1], lsh); r.gain[c] = (int)(2LL * total(rm, from[c], from[c + 1], lsh) - r.diff[c]);
+            }
         }
         // Moves on to the edge behind which `behind` lies: out = sets of everything on its near side; what x would save there, by class.
-        CLADON_INLINE void cross(Word* out, const Word* x, const Word* above, const Word* next, const Word* behind, const Lanes* home, int width, int classes, const int* from, Lanes* tmp, int* gain, int* diff) {
+        CLADON_INLINE void cross(Word* out, const Word* x, const Word* above, const Word* next, const Word* behind, const Lanes* home, int width, int classes, const int* from, Lanes* tmp, int* gain, int* diff, const uint8_t* lsh = nullptr) {
             B *more = reinterpret_cast<B*>(tmp), *less = more + width * H;
             for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h) {
                 B both{};
@@ -144,7 +271,7 @@ template<int S> struct Planes {
                 count(changed); count(better);
                 more[k * H + h] = better; less[k * H + h] = changed;
             }
-            for (int r = 0; r < classes; ++r) { diff[r] = total(less, from[r], from[r + 1]); gain[r] = 2 * total(more, from[r], from[r + 1]) - diff[r]; }
+            for (int r = 0; r < classes; ++r) { diff[r] = total(less, from[r], from[r + 1], lsh); gain[r] = (int)(2LL * total(more, from[r], from[r + 1], lsh) - diff[r]); }
         }
     };
 };
@@ -166,11 +293,13 @@ template<int S> struct Masks {
     struct alignas(64) Lanes { uint64_t v[8]; };
     using Word = Lanes;
     static void put(Word& w, int site, int state) {
-        const uint64_t x = state < S ? uint64_t(1) << state : ANY;
+        const uint64_t x = (S == 4 && state >= 16 && state < 32)
+            ? uint64_t(state & 15)
+            : (state < S ? uint64_t(1) << state : ANY);
         w.v[site / DIGITS] |= x << ((site % DIGITS) * STEP);
     }
-    static int observed(const Word& w) {
-        int n = 0;
+    static int64_t observed(const Word& w, const uint8_t* = nullptr) {
+        int64_t n = 0;
         for (uint64_t x : w.v) n += std::popcount((((~x) & USED) + USED) & FLAG);
         return n;
     }
@@ -246,6 +375,11 @@ template<int S> struct Masks {
         }
         CLADON_INLINE M count(const M& p_in) {
             M p = p_in;
+#if CLADON_X86
+            if constexpr (std::is_same_v<X, Packed>) {
+                { vpopcnt64_zmm(&p); return p; }
+            }
+#endif
             if constexpr (Local || std::is_same_v<X, Packed>) {
                 for (int i = 0; i < N; ++i) p[i] = std::popcount((uint64_t)p[i]);
                 return p;
@@ -258,12 +392,13 @@ template<int S> struct Masks {
         CLADON_INLINE void merge(Word* o, const Word* x, const Word* y, int width, const Digit* digits = nullptr) {
             for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h) at(o[k], h) = join(at(x[k], h), at(y[k], h), digits, k);
         }
-        CLADON_INLINE int insertion(const Word* x, const Word* left, const Word* right, int width) {
+        CLADON_INLINE int insertion(const Word* x, const Word* left, const Word* right, int width, const uint8_t* = nullptr) {
             M missing{};
             for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h)
                 missing += count(present(at(x[k], h) & join(at(left[k], h), at(right[k], h), nullptr, k), nullptr, k) ^ FLAG);
             return total(missing);
         }
+        CLADON_INLINE int conflicts(const Word* x, const Word* y, int width, const uint8_t*) { return conflicts(x, y, width, (const Digit*)nullptr); }
         CLADON_INLINE int conflicts(const Word* x, const Word* y, int width, const Digit* digits = nullptr) {
             M n{};
             for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h) n += count(present(at(x[k], h) & at(y[k], h), digits, k) ^ (Local ? digits[k].top : FLAG));
@@ -275,7 +410,7 @@ template<int S> struct Masks {
         CLADON_INLINE void match(Lanes* o, const Word* x, const Word* y, int width, const Digit* digits = nullptr) {
             for (int k = 0; k < width; ++k) for (int h = 0; h < H; ++h) at(o[k], h) = present(at(x[k], h) & at(y[k], h), digits, k);
         }
-        template<bool Changing = false> CLADON_INLINE void reach(const Word* x, const Word* edge, const Word* above, const Word* original, const Lanes* home, int, int classes, const Regions* spans, Lanes*, int* saved, int* lost) {
+        template<bool Changing = false> CLADON_INLINE void reach(const Word* x, const Word* edge, const Word* above, const Word* original, const Lanes* home, int, int classes, const Regions* spans, Lanes*, int* saved, int* lost, const uint8_t* = nullptr) {
             for (int r = 0; r < classes; ++r) {
                 M p{}, q{};
                 for (int m = spans->link[r]; m < spans->link[r + 1]; ++m)
@@ -288,7 +423,7 @@ template<int S> struct Masks {
                 saved[r] = total(p); lost[r] = total(q);
             }
         }
-        CLADON_INLINE void score(const Word* x, const Word* edge, const Lanes* home, int, int classes, const Regions* spans, Lanes*, int* gain, int* diff,const Word* other=nullptr) {
+        CLADON_INLINE void score(const Word* x, const Word* edge, const Lanes* home, int, int classes, const Regions* spans, Lanes*, int* gain, int* diff,const Word* other=nullptr, const uint8_t* = nullptr) {
             for (int r = 0; r < classes; ++r) {
                 M p{}, q{};
                 for (int m = spans->link[r]; m < spans->link[r + 1]; ++m)
@@ -302,7 +437,7 @@ template<int S> struct Masks {
                 diff[r] = total(q); gain[r] = (int)(2LL * total(p) - diff[r]);
             }
         }
-        CLADON_INLINE void cross(Word* out, const Word* x, const Word* above, const Word* next, const Word* behind, const Lanes* home, int, int classes, const Regions* spans, Lanes*, int* gain, int* diff) {
+        CLADON_INLINE void cross(Word* out, const Word* x, const Word* above, const Word* next, const Word* behind, const Lanes* home, int, int classes, const Regions* spans, Lanes*, int* gain, int* diff, const uint8_t* = nullptr) {
             for (int r = 0; r < classes; ++r) {
                 M p{}, q{};
                 for (int m = spans->link[r]; m < spans->link[r + 1]; ++m)
@@ -321,7 +456,7 @@ template<int S> struct Masks {
         template<class Hit>
         CLADON_INLINE void siblings(Word* left, Word* right, const Word* x, const Word* above,
                                    const Word* a, const Word* b, const Lanes* home,
-                                   int classes, const Regions* spans, Hit& l, Hit& r) {
+                                   int, int classes, const Regions* spans, Lanes*, Hit& l, Hit& r, const uint8_t* = nullptr) {
             for (int t = 0; t < classes; ++t) {
                 M lp{}, lq{}, rp{}, rq{};
                 for (int m = spans->link[t]; m < spans->link[t + 1]; ++m)
@@ -350,7 +485,10 @@ template<int S> struct Fitch {
     const Data<S>& a;
     int n, width = 0;                                 // words that hold all sites
     Graph g;
-    vector<int> informative;                          // patterns, repeated as often as they occur
+    vector<int> informative;                          // patterns (binary-radix quotiented for S<=4)
+    vector<uint8_t> info_bit, lane_shift;
+    bool has_lane_shift = false;
+    const uint8_t* lshift_ptr() const { return has_lane_shift ? lane_shift.data() : nullptr; }
     vector<uint8_t> group;                            // rate class of each of them in the present order
     int classes = 1;
     array<int, RATES + 1> from{};                     // where every class starts, in groups of sites
@@ -362,10 +500,11 @@ template<int S> struct Fitch {
     vector<const Word*> msg;
     size_t cache = std::numeric_limits<size_t>::max();
     bool compact() const {
-        // Leaves, then three directions, two midpoints and one
-        // regional union per internal vertex in the dense layout.
         const size_t rows = n + 6 * (size_t)(n - 2);
-        return S > 4 && (promoted() || rows * width > cache / sizeof(Word));
+        if constexpr (S > 4) {
+            if (promoted()) return true;
+        }
+        return rows * width > cache / sizeof(Word);
     }
 
 
@@ -391,13 +530,98 @@ template<int S> struct Fitch {
     // For a wide protein alignment one row per internal vertex is the
     // common reference. In a 64-byte word replace only the lanes which
     // differ from it. Both directions may change; the entire lane is stored.
-    struct alignas(16) Codes { uint16_t v[8]; };
+    struct alignas(16) Codes20 { uint16_t v[8]; };
+    struct alignas(64) Codes4  { uint64_t b0[8], b1[8]; }; // 128B exact, 0B padding!
+    using Codes = std::conditional_t<S <= 4, Codes4, Codes20>;
+    static constexpr size_t PLANES_PER_WORD = sizeof(Word) / 64;
+
+#if CLADON_X86
+    CLADON_ZMM void encode_word4_zmm(const Word& w, Codes4& dst, uint16_t& dst_mode, uint64_t*& next) {
+        if constexpr (S <= 4) {
+            const __m512i p0 = _mm512_load_si512(w[0].v), p1 = _mm512_load_si512(w[1].v);
+            const __m512i p2 = _mm512_load_si512(w[2].v), p3 = _mm512_load_si512(w[3].v);
+            const __m512i all4 = _mm512_and_si512(_mm512_and_si512(p0, p1), _mm512_and_si512(p2, p3));
+            const __m512i cov  = _mm512_or_si512(_mm512_or_si512(p0, p1), _mm512_or_si512(p2, p3));
+            const __m512i q0 = _mm512_andnot_si512(all4, p0), q1 = _mm512_andnot_si512(all4, p1);
+            const __m512i q2 = _mm512_andnot_si512(all4, p2), q3 = _mm512_andnot_si512(all4, p3);
+            const __m512i any2 = _mm512_or_si512(
+                _mm512_or_si512(_mm512_and_si512(q0, _mm512_or_si512(q1, _mm512_or_si512(q2, q3))),
+                                _mm512_and_si512(q1, _mm512_or_si512(q2, q3))),
+                _mm512_and_si512(q2, q3));
+            const __m512i bad = _mm512_or_si512(any2, _mm512_xor_si512(cov, _mm512_set1_epi64(-1LL)));
+            const unsigned m_bad  = (unsigned)_mm512_test_epi64_mask(bad, bad);
+            const unsigned m_all4 = (unsigned)_mm512_test_epi64_mask(all4, all4);
+            if (__builtin_expect((m_bad | m_all4) == 0, 1)) {
+                _mm512_store_si512(dst.b0, _mm512_or_si512(q1, q3));
+                _mm512_store_si512(dst.b1, _mm512_or_si512(q2, q3));
+                dst_mode = 0;
+                return;
+            }
+            if (__builtin_expect(m_bad == 0, 1)) {
+                _mm512_store_si512(dst.b0, _mm512_or_si512(q1, q3));
+                _mm512_store_si512(dst.b1, _mm512_or_si512(q2, q3));
+                _mm512_mask_compressstoreu_epi64(next, (__mmask8)m_all4, all4);
+                next += std::popcount(m_all4);
+                uint16_t md = 0;
+                for (unsigned m = m_all4; m; m &= m - 1) md |= (uint16_t)(1u << (2 * std::countr_zero(m)));
+                dst_mode = md;
+                return;
+            }
+        }
+        uint16_t md = 0;
+        for (int h = 0; h < 8; ++h) {
+            const uint64_t s0 = w[0].v[h], s1 = w[1].v[h], s2 = w[2].v[h], s3 = w[3].v[h];
+            const uint64_t a4 = s0 & s1 & s2 & s3;
+            const uint64_t r0 = s0 & ~a4, r1 = s1 & ~a4, r2 = s2 & ~a4, r3 = s3 & ~a4;
+            const uint64_t a2 = (r0 & (r1 | r2 | r3)) | (r1 & (r2 | r3)) | (r2 & r3);
+            const uint64_t cv = r0 | r1 | r2 | r3 | a4;
+            if (a2 == 0 && cv == ~uint64_t(0)) {
+                dst.b0[h] = r1 | r3; dst.b1[h] = r2 | r3;
+                if (a4 != 0) { md |= (uint16_t)(1u << (2 * h)); *next++ = a4; }
+            } else {
+                dst.b0[h] = s0; dst.b1[h] = s1;
+                md |= (uint16_t)(2u << (2 * h));
+                *next++ = s2; *next++ = s3;
+            }
+        }
+        dst_mode = md;
+    }
+#endif
+    static void encode_word4(const Word& w, Codes4& dst, uint16_t& dst_mode, uint64_t*& next) {
+#if CLADON_X86
+        if (zmm_cpu()) { encode_word4_zmm(w, dst, dst_mode, next); return; }
+#endif
+        uint16_t md = 0;
+        for (int h = 0; h < 8; ++h) {
+            const uint64_t p0 = w[0].v[h], p1 = w[1].v[h], p2 = w[2].v[h], p3 = w[3].v[h];
+            const uint64_t all4 = p0 & p1 & p2 & p3;
+            const uint64_t q0 = p0 & ~all4, q1 = p1 & ~all4, q2 = p2 & ~all4, q3 = p3 & ~all4;
+            const uint64_t any2 = (q0 & (q1 | q2 | q3)) | (q1 & (q2 | q3)) | (q2 & q3);
+            const uint64_t cov = q0 | q1 | q2 | q3 | all4;
+            if (any2 == 0 && cov == ~uint64_t(0)) {
+                dst.b0[h] = q1 | q3;
+                dst.b1[h] = q2 | q3;
+                if (all4 != 0) {
+                    md |= (uint16_t)(1u << (2 * h));
+                    *next++ = all4;
+                }
+            } else {
+                dst.b0[h] = p0;
+                dst.b1[h] = p1;
+                md |= (uint16_t)(2u << (2 * h));
+                *next++ = p2;
+                *next++ = p3;
+            }
+        }
+        dst_mode = md;
+    }
+
     struct Ribbon {
-        // A difference with one or two set bits is its two endpoint
-        // indices. Any larger difference follows in the literal stream.
         static constexpr unsigned LITERAL = 1u << 12;
-        struct Span { size_t ref; const uint16_t* small; const uint64_t* full; };
+        static constexpr unsigned QUAD    = 1u << 13;
+        struct Span { size_t ref; const uint16_t* small; const uint16_t* quad; const uint64_t* full; };
         AlignedArray<Codes> codes;
+        Array<uint16_t> core_modes;
         Array<const uint64_t*> extra;
         Array<Span> where;
         AlignedArray<uint8_t> mask;
@@ -415,187 +639,471 @@ template<int S> struct Fitch {
                 return pool.get() + pool.room - available;
             }
         };
-        // Streams belong to disjoint jobs, never to the thread which
-        // happened to run them. Their row order and sizes are reproducible.
         struct Tape {
             Stream<uint64_t> raw;
             Stream<uint16_t> patch;
+            Stream<uint16_t> quad;
         };
         std::deque<Tape> tapes;
         size_t width = 0, reserve = 0;
         void discard() {
             Array<Span>().swap(where); mask.clear(); tapes.clear();
-            Array<const uint64_t*>().swap(extra); codes.clear(); width = 0;
+            Array<const uint64_t*>().swap(extra);
+            Array<uint16_t>().swap(core_modes);
+            codes.clear(); width = 0;
         }
         size_t bytes() const {
             size_t total = 0;
             for (const auto& tape : tapes)
-                total += tape.raw.allocation * sizeof(uint64_t) + tape.patch.allocation * sizeof(uint16_t);
+                total += tape.raw.allocation * sizeof(uint64_t)
+                       + tape.patch.allocation * sizeof(uint16_t)
+                       + tape.quad.allocation * sizeof(uint16_t);
             return total + mask.room + where.capacity() * sizeof(Span)
-                + extra.capacity() * sizeof(const uint64_t*) + codes.room * sizeof(Codes);
+                + extra.capacity() * sizeof(const uint64_t*)
+                + core_modes.capacity() * sizeof(uint16_t)
+                + codes.room * sizeof(Codes);
         }
         void init(int w, size_t rows, size_t count, size_t jobs = 1) {
-            static_assert(S == 20 && Sets::DIGITS == 3);
-            discard(); width = w; where.resize(rows); mask.size(rows * w);
+            discard(); width = w; where.resize(rows);
+            mask.size(rows * w * PLANES_PER_WORD);
             extra.resize(count); codes.size(count * width);
-            tapes.resize(jobs); reserve = (rows + jobs - 1) / jobs;
+            if constexpr (S <= 4) core_modes.resize(count * width);
+            tapes.resize(jobs); reserve = ((rows + jobs - 1) / jobs) * PLANES_PER_WORD;
         }
 #if CLADON_X86
-        CLADON_ZMM void decode(Word* row, size_t w, const uint8_t* tag, const uint16_t* src, const uint64_t* full) {
+        CLADON_ZMM void decode(Lanes* row, size_t lw, const uint8_t* tag, const uint16_t* src, const uint16_t* qsrc, const uint64_t* full) {
             const __m512i one = _mm512_set1_epi64(1), lo = _mm512_set1_epi64(63);
-            const __m512i lit = _mm512_set1_epi64(LITERAL);
-            for (size_t i=0; i<w; ++i) {
-                const unsigned mask = tag[i], n = std::popcount(mask);
-                if (!mask) continue;
+            const __m512i lit = _mm512_set1_epi64(LITERAL), qbit = _mm512_set1_epi64(QUAD);
+            for (size_t i=0; i<lw; ++i) {
+                const unsigned m = tag[i], n = std::popcount(m);
+                if (!m) continue;
                 const auto packed = _mm_maskz_loadu_epi16((1u << n) - 1u, src);
                 src += n;
-                const __m512i z = _mm512_maskz_expand_epi64(mask, _mm512_cvtepu16_epi64(packed));
-                const auto more = _mm512_cmpeq_epi64_mask(z, lit);
-                const auto a = _mm512_sllv_epi64(one, _mm512_and_si512(z, lo));
-                const auto b = _mm512_sllv_epi64(one, _mm512_srli_epi64(z, 6));
-                const auto d = _mm512_mask_expandloadu_epi64(_mm512_or_si512(a,b), more, full);
-                full += std::popcount((unsigned)more);
+                const __m512i z = _mm512_maskz_expand_epi64(m, _mm512_cvtepu16_epi64(packed));
+                const __mmask8 more  = _mm512_cmpeq_epi64_mask(z, lit);
+                const __mmask8 mquad = _mm512_test_epi64_mask(z, qbit);
+                const __m512i a = _mm512_sllv_epi64(one, _mm512_and_si512(z, lo));
+                const __m512i b = _mm512_sllv_epi64(one, _mm512_and_si512(_mm512_srli_epi64(z, 6), lo));
+                __m512i d = _mm512_or_si512(a, b);
+                if (mquad) {
+                    const unsigned nq = std::popcount((unsigned)mquad);
+                    const auto qpack = _mm_maskz_loadu_epi16((1u << nq) - 1u, qsrc);
+                    qsrc += nq;
+                    const __m512i q = _mm512_maskz_expand_epi64(mquad, _mm512_cvtepu16_epi64(qpack));
+                    const __m512i c = _mm512_sllv_epi64(one, _mm512_and_si512(q, lo));
+                    const __m512i e = _mm512_sllv_epi64(one, _mm512_srli_epi64(q, 6));
+                    d = _mm512_mask_or_epi64(d, mquad, d, _mm512_or_si512(c, e));
+                }
+                if (more) {
+                    d = _mm512_mask_expandloadu_epi64(d, more, full);
+                    full += std::popcount((unsigned)more);
+                }
                 const __m512i v = _mm512_load_si512(row+i);
-                _mm512_store_si512(row+i, _mm512_mask_xor_epi64(v, mask, v, d));
+                _mm512_store_si512(row+i, _mm512_mask_xor_epi64(v, m, v, d));
             }
         }
 #endif
-        // A lane consists of three nonempty masks. Adding 1 to a
-        // full mask gives just its guard bit (state S). Then subtracting
-        // one from each field borrows nowhere, and clears its only
-        // bit iff each field was a power of two.
         void write_core(size_t k, const Word* src, int slot = 0) {
             auto& raw = tapes[slot].raw;
-            auto* next = raw.row(8 * width, reserve);
-            extra[k] = next;
             auto* dst = codes.get() + k * width;
-            for (size_t i = 0; i < width; ++i) for (int h = 0; h < 8; ++h) {
-                const uint64_t x = src[i].v[h];
-                const uint64_t y = x + (((x + Sets::ONES) & Sets::FLAG) >> S);
-                if (y & (y - Sets::ONES)) {
-                    dst[i].v[h] = 1u << 15;
-                    *next++ = x;
-                } else {
-                    dst[i].v[h] = (uint16_t)(std::countr_zero(y)
-                        | (std::countr_zero(y >> Sets::STEP) << 5)
-                        | (std::countr_zero(y >> (2 * Sets::STEP)) << 10));
+            if constexpr (S <= 4) {
+                auto* m_dst = core_modes.data() + k * width;
+                auto* next = raw.row(16 * width, reserve);
+                extra[k] = next;
+                for (size_t i = 0; i < width; ++i) encode_word4(src[i], dst[i], m_dst[i], next);
+                raw.available -= next - extra[k];
+            } else {
+                auto* next = raw.row(8 * width, reserve);
+                extra[k] = next;
+                for (size_t i = 0; i < width; ++i) for (int h = 0; h < 8; ++h) {
+                    const uint64_t x = src[i].v[h];
+                    const uint64_t y = x + (((x + Sets::ONES) & Sets::FLAG) >> S);
+                    if (y & (y - Sets::ONES)) {
+                        dst[i].v[h] = 1u << 15;
+                        *next++ = x;
+                    } else {
+                        dst[i].v[h] = (uint16_t)(std::countr_zero(y)
+                            | (std::countr_zero(y >> Sets::STEP) << 5)
+                            | (std::countr_zero(y >> (2 * Sets::STEP)) << 10));
+                    }
                 }
+                raw.available -= next - extra[k];
             }
-            raw.available -= next - extra[k];
         }
         const Word* read_core(size_t k, Word* out) const {
-            return Fitch<S>::template restore<false, true>(codes.get() + k * width, out, (int)width, extra[k]);
+            const uint16_t* m_ptr = (S <= 4) ? (core_modes.data() + k * width) : nullptr;
+            return Fitch<S>::template restore<false, true>(codes.get() + k * width, m_ptr, out, (int)width, extra[k]);
         }
-        void write(size_t k, const Word* row, const Word* base, size_t ref, int slot = 0) {
-            auto& [raw, patch] = tapes[slot];
-            auto* small = patch.row(8 * width, reserve);
-            auto* full = raw.row(8 * width, reserve);
-            where[k] = {ref,small,full};
-            uint8_t* tag = mask.get() + k*width;
-            for (size_t i=0; i<width; ++i) {
+#if CLADON_X86
+        CLADON_ZMM void write_zmm(const Lanes* row, const Lanes* base, size_t lw, uint8_t* tag, uint16_t*& small, uint16_t*& qdst, uint64_t*& full) {
+            for (size_t i = 0; i < lw; ++i) {
+                const __m512i dvec = _mm512_xor_si512(_mm512_load_si512(row[i].v), _mm512_load_si512(base[i].v));
+                const unsigned bits = (unsigned)_mm512_test_epi64_mask(dvec, dvec);
+                tag[i] = (uint8_t)bits;
+                if (__builtin_expect(bits == 0, 1)) continue;
+                alignas(64) uint64_t dv[8];
+                _mm512_store_si512(dv, dvec);
+                for (unsigned m = bits; m; m &= m - 1) {
+                    const uint64_t delta = dv[std::countr_zero(m)];
+                    const auto r1 = delta & (delta - 1);
+                    if (!(r1 & (r1 - 1))) {
+                        const unsigned low = std::countr_zero(delta), high = 63 - std::countl_zero(delta);
+                        *small++ = (uint16_t)(low | (high << 6));
+                    } else {
+                        const auto r2 = r1 & (r1 - 1), r3 = r2 & (r2 - 1);
+                        if (!(r3 & (r3 - 1))) {
+                            const unsigned b0 = std::countr_zero(delta), b1 = std::countr_zero(r1);
+                            const unsigned b2 = std::countr_zero(r2),    b3 = 63 - std::countl_zero(delta);
+                            *small++ = (uint16_t)(QUAD | b0 | (b1 << 6));
+                            *qdst++  = (uint16_t)(b2 | (b3 << 6));
+                        } else {
+                            *small++ = LITERAL;
+                            *full++ = delta;
+                        }
+                    }
+                }
+            }
+        }
+#endif
+        void write(size_t k, const Word* row_w, const Word* base_w, size_t ref, int slot = 0) {
+            const size_t lw = width * PLANES_PER_WORD;
+            const auto* row = reinterpret_cast<const Lanes*>(row_w);
+            const auto* base = reinterpret_cast<const Lanes*>(base_w);
+            auto& [raw, patch, qstream] = tapes[slot];
+            auto* small = patch.row(8 * lw, reserve);
+            auto* qdst  = qstream.row(8 * lw, reserve);
+            auto* full  = raw.row(8 * lw, reserve);
+            where[k] = {ref, small, qdst, full};
+            uint8_t* tag = mask.get() + k * lw;
+#if CLADON_X86
+            if (zmm_cpu()) {
+                write_zmm(row, base, lw, tag, small, qdst, full);
+                patch.available   -= small - where[k].small;
+                qstream.available -= qdst  - where[k].quad;
+                raw.available     -= full  - where[k].full;
+                return;
+            }
+#endif
+            for (size_t i=0; i<lw; ++i) {
                 unsigned bits = 0;
                 for (int j=0; j<8; ++j) {
                     const uint64_t delta = row[i].v[j] ^ base[i].v[j];
                     if (!delta) continue;
                     bits |= 1u << j;
-                    const auto rest = delta & (delta-1);
-                    if (!(rest & (rest-1))) {
+                    const auto r1 = delta & (delta - 1);
+                    if (!(r1 & (r1 - 1))) {
                         const unsigned low = std::countr_zero(delta), high = 63 - std::countl_zero(delta);
                         *small++ = (uint16_t)(low | (high << 6));
                     } else {
-                        *small++ = LITERAL;
-                        *full++ = delta;
+                        const auto r2 = r1 & (r1 - 1), r3 = r2 & (r2 - 1);
+                        if (!(r3 & (r3 - 1))) {
+                            const unsigned b0 = std::countr_zero(delta), b1 = std::countr_zero(r1);
+                            const unsigned b2 = std::countr_zero(r2),    b3 = 63 - std::countl_zero(delta);
+                            *small++ = (uint16_t)(QUAD | b0 | (b1 << 6));
+                            *qdst++  = (uint16_t)(b2 | (b3 << 6));
+                        } else {
+                            *small++ = LITERAL;
+                            *full++ = delta;
+                        }
                     }
                 }
                 tag[i] = (uint8_t)bits;
             }
-            patch.available -= small - where[k].small;
-            raw.available -= full - where[k].full;
+            patch.available   -= small - where[k].small;
+            qstream.available -= qdst  - where[k].quad;
+            raw.available     -= full  - where[k].full;
         }
-        const Word* read(size_t k, Word* row) const {
-            auto [ref, src, full] = where[k];
-            read_core(ref, row);
-            const uint8_t* tag = mask.get() + k*width;
+        const Word* read(size_t k, Word* row_w) const {
+            const size_t lw = width * PLANES_PER_WORD;
+            auto [ref, src, qsrc, full] = where[k];
+            read_core(ref, row_w);
+            auto* row = reinterpret_cast<Lanes*>(row_w);
+            const uint8_t* tag = mask.get() + k * lw;
 #if CLADON_X86
-            if (zmm_cpu()) { decode(row, width, tag, src, full); return row; }
+            if (zmm_cpu()) { decode(row, lw, tag, src, qsrc, full); return row_w; }
 #endif
-            for (size_t i=0; i<width; ++i) for (unsigned bits=tag[i]; bits; bits&=bits-1) {
+            for (size_t i=0; i<lw; ++i) for (unsigned bits=tag[i]; bits; bits&=bits-1) {
                 const unsigned v = *src++;
-                const uint64_t d = v==LITERAL ? *full++ : (uint64_t{1} << (v & 63)) | (uint64_t{1} << (v >> 6));
+                uint64_t d;
+                if (v == LITERAL) d = *full++;
+                else {
+                    d = (uint64_t{1} << (v & 63)) | (uint64_t{1} << ((v >> 6) & 63));
+                    if (v & QUAD) {
+                        const unsigned q = *qsrc++;
+                        d |= (uint64_t{1} << (q & 63)) | (uint64_t{1} << (q >> 6));
+                    }
+                }
                 row[i].v[std::countr_zero(bits)] ^= d;
             }
-            return row;
+            return row_w;
         }
     };
     Ribbon fixed_rows;
     vector<int> column;
     vector<uint8_t> changed;
-    // A single edge changes at most one state per column. Across a
-    // tree, both the subtotals and the final sum can grow as n * m.
+    // A single edge changes at most one state per column. Across a tree, subtotals & sum can grow as n * m.
     using Length = int64_t;
     Length tree_cost = 0;
     void discard_ribbons(){fixed_rows.discard();}
-    void fill_tip(int u,Word* out) const {
-        constexpr int B=Sets::SITES;
-        std::memset((void*)out,0,sizeof(Word)*width);
-        for(int i=0;i<width;++i)for(int j=0;j<B;++j){
-            const int c=column[(size_t)i*B+j];Sets::put(out[i],j,c<0?S:a.code(u,c));
+    void fill_tip_with_buf(int u, Word* out, uint8_t* row_buf) const {
+        constexpr int B = Sets::SITES;
+        a.decode_row_codes(u, row_buf);
+        if constexpr (S == 4) {
+            for (int i = 0; i < width; ++i) {
+                const int* col_w = column.data() + (size_t)i * B;
+                for (int l = 0; l < 8; ++l) {
+                    const int* col_l = col_w + l * 64;
+                    uint64_t p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+                    for (int b = 0; b < 64; ++b) {
+                        const int c = col_l[b];
+                        const uint8_t st = (c < 0) ? 4u : row_buf[c];
+                        const uint64_t bit = uint64_t(1) << b;
+                        if (st < 4u) {
+                            p0 |= (st == 0u) ? bit : 0ULL;
+                            p1 |= (st == 1u) ? bit : 0ULL;
+                            p2 |= (st == 2u) ? bit : 0ULL;
+                            p3 |= (st == 3u) ? bit : 0ULL;
+                        } else if (st >= 16u && st < 32u) {
+                            p0 |= (st & 1u) ? bit : 0ULL;
+                            p1 |= (st & 2u) ? bit : 0ULL;
+                            p2 |= (st & 4u) ? bit : 0ULL;
+                            p3 |= (st & 8u) ? bit : 0ULL;
+                        } else {
+                            p0 |= bit; p1 |= bit; p2 |= bit; p3 |= bit;
+                        }
+                    }
+                    out[i][0].v[l] = p0; out[i][1].v[l] = p1; out[i][2].v[l] = p2; out[i][3].v[l] = p3;
+                }
+            }
+        } else {
+            std::memset((void*)out, 0, sizeof(Word) * width);
+            for (int i = 0; i < width; ++i) for (int j = 0; j < B; ++j) {
+                const int c = column[(size_t)i * B + j];
+                Sets::put(out[i], j, c < 0 ? S : row_buf[c]);
+            }
         }
     }
-    // Three five-bit leaf codes per lane. State S occupies the guard
-    // bit and represents an unknown: subtract one there to restore the
-    // full set, or drop that bit when only observations are wanted.
+    void fill_tip(int u, Word* out) const {
+        vector<uint8_t> row_buf((size_t)std::max(1, a.p));
+        fill_tip_with_buf(u, out, row_buf.data());
+    }
     AlignedArray<Codes> terminal;
+    Array<uint16_t> term_modes;
+    Array<const uint64_t*> term_extra;
+    std::deque<typename Ribbon::template Stream<uint64_t>> term_tapes;
+
+    void clear_terminal() {
+        terminal.clear();
+        Array<uint16_t>().swap(term_modes);
+        Array<const uint64_t*>().swap(term_extra);
+        term_tapes.clear();
+    }
+    size_t terminal_bytes() const {
+        size_t total = terminal.room * sizeof(Codes)
+                     + term_modes.capacity() * sizeof(uint16_t)
+                     + term_extra.capacity() * sizeof(const uint64_t*);
+        for (const auto& t : term_tapes) total += t.allocation * sizeof(uint64_t);
+        return total;
+    }
+
     void pack_tips(){
-        static_assert(S==20 && Sets::DIGITS==3);
         if(terminal.get())return;
         terminal.size((size_t)n*width);
+        if constexpr (S <= 4) {
+            const int jobs = std::max(1, workers());
+            term_modes.resize((size_t)n * width);
+            term_extra.resize(n);
+            term_tapes.clear();
+            term_tapes.resize(jobs);
+            const size_t chunk_res = std::max<size_t>(256, ((size_t)n / jobs + 1) * 2 * width);
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(static)
+            #pragma omp parallel num_threads(jobs)
 #endif
-        for(int i=0;i<n;++i){
-            Codes* dest=terminal.get()+(size_t)i*width;
-            auto state=[&](int j){const int c=column[j];return c<0?S:(int)a.code(i,c);};
-            for(int k=0;k<width;++k)for(int h=0;h<8;++h){
-                const int j=(k*8+h)*3;
-                dest[k].v[h]=(uint16_t)(state(j)|(state(j+1)<<5)|(state(j+2)<<10));
+            {
+                const int tid = (int)worker();
+#ifdef _OPENMP
+                const int nt = omp_get_num_threads();
+#else
+                const int nt = 1;
+#endif
+                const int i0 = (int)((size_t)tid * n / nt), i1 = (int)((size_t)(tid + 1) * n / nt);
+                AlignedArray<Word> tmp_w(width);
+                vector<uint8_t> row_buf((size_t)std::max(1, a.p));
+                auto& stream = term_tapes[tid];
+                for (int i = i0; i < i1; ++i) {
+                    fill_tip_with_buf(i, tmp_w.get(), row_buf.data());
+                    Codes* dest = terminal.get() + (size_t)i * width;
+                    uint16_t* m_dest = term_modes.data() + (size_t)i * width;
+                    uint64_t* next = stream.row(16 * (size_t)width, chunk_res);
+                    term_extra[i] = next;
+                    for (int k = 0; k < width; ++k) encode_word4(tmp_w.get()[k], dest[k], m_dest[k], next);
+                    stream.available -= next - term_extra[i];
+                }
+            }
+        } else {
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static)
+#endif
+            for(int i=0;i<n;++i){
+                Codes* dest=terminal.get()+(size_t)i*width;
+                auto state=[&](int j){const int c=column[j];return c<0?S:(int)a.code(i,c);};
+                for(int k=0;k<width;++k)for(int h=0;h<8;++h){
+                    const int j=(k*8+h)*3;
+                    dest[k].v[h]=(uint16_t)(state(j)|(state(j+1)<<5)|(state(j+2)<<10));
+                }
             }
         }
     }
 #if CLADON_X86
-    template<bool Observed, bool Escapes> CLADON_ZMM void unpack(const Codes* src, Word* out, int w, const uint64_t* other) {
-        const __m512i one = _mm512_set1_epi64(1), mask = _mm512_set1_epi64(31);
-        const __m512i high = _mm512_set1_epi64(1ULL << (2 * Sets::STEP)), mid = _mm512_set1_epi64(1ULL << Sets::STEP);
-        const __m512i flag = _mm512_set1_epi64(Sets::FLAG);
-        for (int k = 0; k < w; ++k) {
-            const __m512i a = _mm512_cvtepu16_epi64(_mm_load_si128((const __m128i*)(src + k)));
-            const __m512i m = _mm512_or_si512(_mm512_sllv_epi64(one, _mm512_and_si512(a, mask)),
-                _mm512_or_si512(_mm512_sllv_epi64(mid, _mm512_and_si512(_mm512_srli_epi64(a, 5), mask)),
-                                _mm512_sllv_epi64(high, _mm512_srli_epi64(a, 10))));
-            __m512i v = Observed ? _mm512_andnot_si512(flag, m) : _mm512_sub_epi64(m, _mm512_srli_epi64(_mm512_and_si512(flag, m), S));
-            if constexpr (Escapes) {
-                const auto bits = _mm512_movepi64_mask(_mm512_slli_epi64(a, 48));
-                v = _mm512_mask_expandloadu_epi64(v, bits, other);
-                other += std::popcount((unsigned)bits);
+    template<bool Observed> CLADON_ZMM void unpack4(const Codes* src, const uint16_t* modes, Word* out, int w, const uint64_t* other) {
+        if constexpr (S <= 4) {
+            const __m512i all_ones = _mm512_set1_epi64(-1LL);
+            for (int k = 0; k < w; ++k) {
+                const uint16_t md = modes[k];
+                const __m512i lo = _mm512_load_si512(src[k].b0);
+                const __m512i hi = _mm512_load_si512(src[k].b1);
+                if (__builtin_expect(md == 0, 1)) {
+                    const __m512i nlo = _mm512_xor_si512(lo, all_ones);
+                    _mm512_store_si512(out[k][0].v, _mm512_andnot_si512(hi, nlo));
+                    _mm512_store_si512(out[k][1].v, _mm512_andnot_si512(hi, lo));
+                    _mm512_store_si512(out[k][2].v, _mm512_and_si512(hi, nlo));
+                    _mm512_store_si512(out[k][3].v, _mm512_and_si512(hi, lo));
+                    continue;
+                }
+                if (__builtin_expect((md & 0xAAAAu) == 0, 1)) {
+                    unsigned m1 = ((md & 1u)) | ((md >> 1) & 2u) | ((md >> 2) & 4u) | ((md >> 3) & 8u)
+                                | ((md >> 4) & 16u) | ((md >> 5) & 32u) | ((md >> 6) & 64u) | ((md >> 7) & 128u);
+                    const __m512i u = _mm512_maskz_expandloadu_epi64((__mmask8)m1, other);
+                    other += std::popcount(m1);
+                    const __m512i nlo = _mm512_xor_si512(lo, all_ones);
+                    __m512i p0 = _mm512_andnot_si512(hi, nlo);
+                    __m512i p1 = _mm512_andnot_si512(hi, lo);
+                    __m512i p2 = _mm512_and_si512(hi, nlo);
+                    __m512i p3 = _mm512_and_si512(hi, lo);
+                    if constexpr (Observed) {
+                        p0 = _mm512_andnot_si512(u, p0); p1 = _mm512_andnot_si512(u, p1);
+                        p2 = _mm512_andnot_si512(u, p2); p3 = _mm512_andnot_si512(u, p3);
+                    } else {
+                        p0 = _mm512_or_si512(p0, u); p1 = _mm512_or_si512(p1, u);
+                        p2 = _mm512_or_si512(p2, u); p3 = _mm512_or_si512(p3, u);
+                    }
+                    _mm512_store_si512(out[k][0].v, p0);
+                    _mm512_store_si512(out[k][1].v, p1);
+                    _mm512_store_si512(out[k][2].v, p2);
+                    _mm512_store_si512(out[k][3].v, p3);
+                    continue;
+                }
+                for (int h = 0; h < 8; ++h) {
+                    const unsigned mv = (md >> (2 * h)) & 3u;
+                    if (mv == 0) {
+                        const uint64_t l0 = src[k].b0[h], h0 = src[k].b1[h];
+                        out[k][0].v[h] = ~h0 & ~l0; out[k][1].v[h] = ~h0 & l0;
+                        out[k][2].v[h] =  h0 & ~l0; out[k][3].v[h] =  h0 & l0;
+                    } else if (mv == 1) {
+                        const uint64_t l0 = src[k].b0[h], h0 = src[k].b1[h], u0 = *other++;
+                        const uint64_t keep = Observed ? ~u0 : ~uint64_t(0);
+                        const uint64_t fill = Observed ? uint64_t(0) : u0;
+                        out[k][0].v[h] = ((~h0 & ~l0) & keep) | fill;
+                        out[k][1].v[h] = ((~h0 &  l0) & keep) | fill;
+                        out[k][2].v[h] = (( h0 & ~l0) & keep) | fill;
+                        out[k][3].v[h] = (( h0 &  l0) & keep) | fill;
+                    } else {
+                        uint64_t p0 = src[k].b0[h], p1 = src[k].b1[h], p2 = *other++, p3 = *other++;
+                        if constexpr (Observed) {
+                            const uint64_t all4 = p0 & p1 & p2 & p3;
+                            p0 &= ~all4; p1 &= ~all4; p2 &= ~all4; p3 &= ~all4;
+                        }
+                        out[k][0].v[h] = p0; out[k][1].v[h] = p1; out[k][2].v[h] = p2; out[k][3].v[h] = p3;
+                    }
+                }
             }
-            _mm512_store_si512(out + k, v);
+        }
+    }
+    template<bool Observed, bool Escapes> CLADON_ZMM void unpack20(const Codes* src, Word* out, int w, const uint64_t* other) {
+        if constexpr (S > 4) {
+            const __m512i one = _mm512_set1_epi64(1), mask = _mm512_set1_epi64(31);
+            const __m512i high = _mm512_set1_epi64(1ULL << (2 * Sets::STEP)), mid = _mm512_set1_epi64(1ULL << Sets::STEP);
+            const __m512i flag = _mm512_set1_epi64(Sets::FLAG);
+            for (int k = 0; k < w; ++k) {
+                const __m512i a = _mm512_cvtepu16_epi64(_mm_load_si128((const __m128i*)(src + k)));
+                const __m512i m = _mm512_or_si512(_mm512_sllv_epi64(one, _mm512_and_si512(a, mask)),
+                    _mm512_or_si512(_mm512_sllv_epi64(mid, _mm512_and_si512(_mm512_srli_epi64(a, 5), mask)),
+                                    _mm512_sllv_epi64(high, _mm512_srli_epi64(a, 10))));
+                __m512i v = Observed ? _mm512_andnot_si512(flag, m) : _mm512_sub_epi64(m, _mm512_srli_epi64(_mm512_and_si512(flag, m), S));
+                if constexpr (Escapes) {
+                    const auto bits = _mm512_movepi64_mask(_mm512_slli_epi64(a, 48));
+                    v = _mm512_mask_expandloadu_epi64(v, bits, other);
+                    other += std::popcount((unsigned)bits);
+                }
+                _mm512_store_si512(out + k, v);
+            }
         }
     }
 #endif
-    template<bool Observed, bool Escapes> static const Word* restore(const Codes* src, Word* out, int w, const uint64_t* other) {
+    template<bool Observed, bool Escapes> static const Word* restore(const Codes* src, const uint16_t* modes, Word* out, int w, const uint64_t* other) {
+        if constexpr (S <= 4) {
 #if CLADON_X86
-        if (zmm_cpu()) { unpack<Observed, Escapes>(src, out, w, other); return out; }
+            if (zmm_cpu()) { unpack4<Observed>(src, modes, out, w, other); return out; }
 #endif
-        for (int k = 0; k < w; ++k) for (int h = 0; h < 8; ++h) {
-            const unsigned u = src[k].v[h];
-            if constexpr (Escapes) if (u >> 15) { out[k].v[h] = *other++; continue; }
-            const auto m = (uint64_t{1} << (u & 31)) | (uint64_t{1} << (((u >> 5) & 31) + Sets::STEP)) | (uint64_t{1} << ((u >> 10) + 2 * Sets::STEP));
-            out[k].v[h] = Observed ? m & Sets::USED : m - ((m & Sets::FLAG) >> S);
+            for (int k = 0; k < w; ++k) {
+                const uint16_t md = modes[k];
+                if (md == 0) {
+                    for (int h = 0; h < 8; ++h) {
+                        const uint64_t lo = src[k].b0[h], hi = src[k].b1[h];
+                        out[k][0].v[h] = ~hi & ~lo;
+                        out[k][1].v[h] = ~hi &  lo;
+                        out[k][2].v[h] =  hi & ~lo;
+                        out[k][3].v[h] =  hi &  lo;
+                    }
+                    continue;
+                }
+                for (int h = 0; h < 8; ++h) {
+                    const unsigned mv = (md >> (2 * h)) & 3u;
+                    if (mv == 0) {
+                        const uint64_t lo = src[k].b0[h], hi = src[k].b1[h];
+                        out[k][0].v[h] = ~hi & ~lo;
+                        out[k][1].v[h] = ~hi &  lo;
+                        out[k][2].v[h] =  hi & ~lo;
+                        out[k][3].v[h] =  hi &  lo;
+                    } else if (mv == 1) {
+                        const uint64_t lo = src[k].b0[h], hi = src[k].b1[h], u = *other++;
+                        const uint64_t keep = Observed ? ~u : ~uint64_t(0);
+                        const uint64_t fill = Observed ? uint64_t(0) : u;
+                        out[k][0].v[h] = ((~hi & ~lo) & keep) | fill;
+                        out[k][1].v[h] = ((~hi &  lo) & keep) | fill;
+                        out[k][2].v[h] = (( hi & ~lo) & keep) | fill;
+                        out[k][3].v[h] = (( hi &  lo) & keep) | fill;
+                    } else {
+                        uint64_t p0 = src[k].b0[h], p1 = src[k].b1[h], p2 = *other++, p3 = *other++;
+                        if constexpr (Observed) {
+                            const uint64_t all4 = p0 & p1 & p2 & p3;
+                            p0 &= ~all4; p1 &= ~all4; p2 &= ~all4; p3 &= ~all4;
+                        }
+                        out[k][0].v[h] = p0; out[k][1].v[h] = p1; out[k][2].v[h] = p2; out[k][3].v[h] = p3;
+                    }
+                }
+            }
+            return out;
+        } else {
+            (void)modes;
+#if CLADON_X86
+            if (zmm_cpu()) { unpack20<Observed, Escapes>(src, out, w, other); return out; }
+#endif
+            for (int k = 0; k < w; ++k) for (int h = 0; h < 8; ++h) {
+                const unsigned u = src[k].v[h];
+                if constexpr (Escapes) if (u >> 15) { out[k].v[h] = *other++; continue; }
+                const auto m = (uint64_t{1} << (u & 31)) | (uint64_t{1} << (((u >> 5) & 31) + Sets::STEP)) | (uint64_t{1} << ((u >> 10) + 2 * Sets::STEP));
+                out[k].v[h] = Observed ? m & Sets::USED : m - ((m & Sets::FLAG) >> S);
+            }
+            return out;
         }
-        return out;
     }
     template<bool Observed> const Word* leaf(int v, Word* out) const {
-        return restore<Observed, false>(terminal.get() + (size_t)v * width, out, width, nullptr);
+        if constexpr (S <= 4) {
+            return restore<Observed, true>(terminal.get() + (size_t)v * width, term_modes.data() + (size_t)v * width, out, width, term_extra[v]);
+        } else {
+            return restore<Observed, false>(terminal.get() + (size_t)v * width, nullptr, out, width, nullptr);
+        }
     }
     const Word* incoming(int d,Word* out) const {
         return g.src[d]<n?leaf<false>(g.src[d],out):fixed_rows.read(d,out);
@@ -665,23 +1173,66 @@ template<int S> struct Fitch {
             const auto* a = inside(r.below[0], t);
             const auto* b = inside(r.below[1], t + width);
             merge(partial(r.edge), a, b, width);
-            cost[slot] += conflicts(a, b, width);
+            cost[slot] += conflicts(a, b, width, lshift_ptr());
         });
         const auto* a = inside(0, tmp.get());
         const auto* b = inside(1, tmp.get() + width);
-        const Length root = conflicts(a, b, width);
+        const Length root = conflicts(a, b, width, lshift_ptr());
         tree_cost = std::accumulate(cost.begin(), cost.end(), root);
         changed.assign(g.E, 0); changed[0] = root != 0;
     }
     // The globally optimal states at a three-way vertex are those
     // present in all three incoming sets, else any two, else any one.
     // This is a reference for encoding; no subset assumption is needed.
+#if CLADON_X86
+    CLADON_ZMM void centre4_zmm(Word* out, const Word* a, const Word* b, const Word* c, int w) {
+        for (int i = 0; i < w; ++i) {
+            __m512i three[S], two[S], one[S];
+            __m512i has3 = _mm512_setzero_si512(), has2 = _mm512_setzero_si512();
+            for (int s = 0; s < S; ++s) {
+                const __m512i va = _mm512_load_si512(a[i][s].v);
+                const __m512i vb = _mm512_load_si512(b[i][s].v);
+                const __m512i vc = _mm512_load_si512(c[i][s].v);
+                const __m512i ab_and = _mm512_and_si512(va, vb);
+                const __m512i ab_or  = _mm512_or_si512(va, vb);
+                three[s] = _mm512_and_si512(ab_and, vc);
+                two[s]   = _mm512_or_si512(ab_and, _mm512_and_si512(ab_or, vc));
+                one[s]   = _mm512_or_si512(ab_or, vc);
+                has3 = _mm512_or_si512(has3, three[s]);
+                has2 = _mm512_or_si512(has2, two[s]);
+            }
+            for (int s = 0; s < S; ++s) {
+                const __m512i t2 = _mm512_andnot_si512(has3, two[s]);
+                const __m512i t1 = _mm512_andnot_si512(has2, one[s]);
+                _mm512_store_si512(out[i][s].v, _mm512_or_si512(three[s], _mm512_or_si512(t2, t1)));
+            }
+        }
+    }
+#endif
     void centre(Word* out,const Word* a,const Word* b,const Word* c) const {
-        auto nonempty=[](uint64_t x){const auto u=(x+Sets::USED)&Sets::FLAG;return u-(u>>S);};
-        for(int i=0;i<width;++i)for(int j=0;j<8;++j){
-            const auto v=a[i].v[j],w=b[i].v[j],z=c[i].v[j];
-            const auto three=v&w&z,two=(v&w)|((v|w)&z);
-            out[i].v[j]=three|(two&~nonempty(three))|((v|w|z)&~nonempty(two));
+        if constexpr (S <= 4) {
+#if CLADON_X86
+            if (zmm_cpu()) { centre4_zmm(out, a, b, c, width); return; }
+#endif
+            for (int i = 0; i < width; ++i) for (int h = 0; h < 8; ++h) {
+                uint64_t three[S], two[S], one[S], has3 = 0, has2 = 0;
+                for (int s = 0; s < S; ++s) {
+                    const uint64_t v = a[i][s].v[h], w = b[i][s].v[h], z = c[i][s].v[h];
+                    three[s] = v & w & z;
+                    two[s]   = (v & w) | ((v | w) & z);
+                    one[s]   = v | w | z;
+                    has3 |= three[s];
+                    has2 |= two[s];
+                }
+                for (int s = 0; s < S; ++s) out[i][s].v[h] = three[s] | (two[s] & ~has3) | (one[s] & ~has2);
+            }
+        } else {
+            auto nonempty=[](uint64_t x){const auto u=(x+Sets::USED)&Sets::FLAG;return u-(u>>S);};
+            for(int i=0;i<width;++i)for(int j=0;j<8;++j){
+                const auto v=a[i].v[j],w=b[i].v[j],z=c[i].v[j];
+                const auto three=v&w&z,two=(v&w)|((v|w)&z);
+                out[i].v[j]=three|(two&~nonempty(three))|((v|w|z)&~nonempty(two));
+            }
         }
     }
     void outward() {
@@ -723,15 +1274,26 @@ template<int S> struct Fitch {
     }
     void summarize(const uint8_t* keep){
         many.assign(regions.size(),0);
-        AlignedArray<Word> local((forest.size() + 1) * 3 * width);
+        const size_t per_slot = (S <= 4 && a.has_iupac) ? 5 : 3;
+        AlignedArray<Word> local((forest.size() + 1) * per_slot * width);
         traverse<true>([&](int k, int slot) {
-            Word* temp = local.get() + (size_t)slot * 3 * width;
+            Word* temp = local.get() + (size_t)slot * per_slot * width;
             const Word* use[5];int size=0,both=0;
             for(int i=0;i<2;++i){
                 const int z=regions[k].below[i],p=first[z];
                 // With every edge eligible, a child region already
                 // includes the state set at its root.
                 if(!keep||keep[z]){
+                    if constexpr (S <= 4) {
+                        if (p < 0 && a.has_iupac) {
+                            const Word* w0 = incoming(z, temp + 3 * (size_t)width);
+                            const Word* w1 = incoming(z ^ 1, temp + 4 * (size_t)width);
+                            merge(temp + (size_t)i * width, w0, w1, width);
+                            use[size++] = temp + (size_t)i * width;
+                            ++many[k];
+                            continue;
+                        }
+                    }
                     if(keep||p<0)use[size++]=endpoint(z,temp+(size_t)i*width);
                     ++both;++many[k];
                 }
@@ -742,8 +1304,10 @@ template<int S> struct Fitch {
             if(size){
                 std::memcpy(dest,use[0],(size_t)width*sizeof(Word));
                 for(int j=1;j<size;++j){
-                    const Word* row=use[j];
-                    for(int t=0;t<width;++t)for(int h=0;h<8;++h)dest[t].v[h]|=row[t].v[h];
+                    const auto* row = reinterpret_cast<const Lanes*>(use[j]);
+                    auto* dst_l = reinterpret_cast<Lanes*>(dest);
+                    for (size_t t = 0; t < (size_t)width * PLANES_PER_WORD; ++t)
+                        for (int h = 0; h < 8; ++h) dst_l[t].v[h] |= row[t].v[h];
                 }
             }
         });
@@ -881,7 +1445,7 @@ template<int S> struct Fitch {
     vector<int> many;
     void select_edges(const uint8_t* keep) {
         if constexpr (S > 4) if (promoted()) { local_bounds(*this, keep); return; }
-        if constexpr(S>4)if(compact()){summarize(keep);return;}
+        if (compact()) { summarize(keep); return; }
         many.assign(regions.size(), 0);
         for (int k = (int)regions.size(); k-- > 0;) {
             Word* out = at(k, 0);
@@ -904,16 +1468,38 @@ template<int S> struct Fitch {
     explicit Fitch(const Data<S>& a0, WorkSpace* pool = nullptr, size_t capacity = std::numeric_limits<size_t>::max())
         : a(a0), n(a.n), scratch(pool ? *pool : local), cache(capacity) {
         if constexpr (S > 4) alphabet.resize(a.p);
-        for (int s = 0; s < a.p; ++s) {
-            array<int, S> c{}; uint32_t common = Data<S>::full;
-            for (int i = 0; i < n; ++i) {
-                uint32_t m = a.get(i, s); common &= m;
-                if (m != Data<S>::full && std::has_single_bit(m)) ++c[std::countr_zero(m)];
+        // A pattern is informative if no state is shared by all taxa and at least two states occur twice. Every worker judges a stretch of
+        // patterns on its own, so nothing is kept but the verdicts.
+        vector<uint8_t> keep(a.p, 0);
+        constexpr int STRETCH = 64;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(dynamic, 1) if ((size_t)n * a.p >= 65536)
+#endif
+        for (int s0 = 0; s0 < a.p; s0 += STRETCH) {
+            const int wide = std::min(STRETCH, a.p - s0);
+            array<array<int, S>, STRETCH> seen{};
+            array<uint32_t, STRETCH> common;
+            common.fill(Data<S>::full);
+            for (int i = 0; i < n; ++i)
+                for (int k = 0; k < wide; ++k) {
+                    const uint32_t m = a.get(i, s0 + k);
+                    common[k] &= m;
+                    if (m != Data<S>::full && std::has_single_bit(m)) ++seen[k][std::countr_zero(m)];
+                }
+            for (int k = 0; k < wide; ++k) {
+                if (common[k] || std::count_if(seen[k].begin(), seen[k].end(), [](int x) { return x >= 2; }) < 2) continue;
+                keep[s0 + k] = 1;
+                if constexpr (S > 4) for (int j = 0; j < S; ++j) if (seen[k][j]) alphabet[s0 + k] |= 1u << j;
             }
-            if (common) continue;
-            if (std::count_if(c.begin(), c.end(), [](int x) { return x >= 2; }) < 2) continue;
-            if constexpr (S > 4) for (int j = 0; j < S; ++j) if (c[j]) alphabet[s] |= 1u << j;
-            for (int k = 0; k < a.weight[s]; ++k) informative.push_back(s);
+        }
+        for (int s = 0; s < a.p; ++s) {
+            if (!keep[s]) continue;
+            if constexpr (S <= 4) {
+                for (int w = a.weight[s], b = 0; w > 0; w >>= 1, ++b)
+                    if (w & 1) { informative.push_back(s); info_bit.push_back((uint8_t)b); }
+            } else {
+                for (int k = 0; k < a.weight[s]; ++k) informative.push_back(s);
+            }
         }
         // Radix order by the terminal occupancy vector. This changes
         // only which integer Fitch counts occupy one physical word.
@@ -924,7 +1510,7 @@ template<int S> struct Fitch {
                 holes.clear();
                 size_t kept = 0;
                 for (int k : informative) {
-                    if (a.code(v, k) >= S) holes.push_back(k);
+                    if (a.get(v, k) == Data<S>::full) holes.push_back(k);
                     else informative[kept++] = k;
                 }
                 std::copy(holes.begin(), holes.end(), informative.begin() + kept);
@@ -939,8 +1525,8 @@ template<int S> struct Fitch {
     // their actual byte count to the next user of the same memory.
     size_t retired = 0;
     size_t release() {
-        const size_t space=leaves.room*sizeof(Word)+scratch.bytes.room+fixed_rows.bytes()+terminal.room*sizeof(Codes);
-        discard_ribbons();terminal.clear();local_words.clear();
+        const size_t space=leaves.room*sizeof(Word)+scratch.bytes.room+fixed_rows.bytes()+terminal_bytes();
+        discard_ribbons();clear_terminal();local_words.clear();
         leaves.clear(); scratch.clear();
         f = profile = nullptr;
         many.clear(); regions.clear(); first.clear(); width = 0;
@@ -958,21 +1544,62 @@ template<int S> struct Fitch {
         const int used = (int)informative.size();
         vector<uint8_t> now(used, 0);
         if (modal) for (int j = 0; j < used; ++j) now[j] = modal[informative[j]];
-        if (!promoted() && width && now == group && classes == (modal ? RATES : 1)) return;
+        bool is_prom = false;
+        if constexpr (S > 4) is_prom = promoted();
+        if (!is_prom && width && now == group && classes == (modal ? RATES : 1)) return;
         local_words.clear();
-        terminal.clear();
+        clear_terminal();
         group = std::move(now);
         classes = modal ? RATES : 1;
-        array<int, RATES> count{}, next;
-        for (uint8_t r : group) ++count[r];
-        from = {};
-        for (int r = 0; r < RATES; ++r) { from[r + 1] = from[r] + (count[r] + GROUP - 1) / GROUP; next[r] = from[r] * GROUP; }
-        width = std::max(1, (from[RATES] * GROUP + SITES - 1) / SITES);
-        column.assign((size_t)width * SITES, -1);    // pattern at every place
-        for (int j = 0; j < used; ++j) column[next[group[j]]++] = informative[j];
+        uint8_t max_b = 0;
+        if constexpr (S <= 4) {
+            for (uint8_t b : info_bit) if (b > max_b) max_b = b;
+        }
+        if constexpr (S <= 4) {
+            if (max_b > 0) {
+                has_lane_shift = true;
+                constexpr int MAX_B = 31;
+                array<array<int, MAX_B>, RATES> cnt_rb{}, next_rb{};
+                for (int j = 0; j < used; ++j) ++cnt_rb[group[j]][info_bit[j]];
+                from = {};
+                vector<uint8_t> lsh;
+                for (int r = 0; r < RATES; ++r) {
+                    from[r] = (int)lsh.size();
+                    for (int b = 0; b <= (int)max_b; ++b) {
+                        const int nl = (cnt_rb[r][b] + GROUP - 1) / GROUP;
+                        next_rb[r][b] = (int)lsh.size() * GROUP;
+                        for (int l = 0; l < nl; ++l) lsh.push_back((uint8_t)b);
+                    }
+                    from[r + 1] = (int)lsh.size();
+                }
+                width = std::max(1, ((int)lsh.size() * GROUP + SITES - 1) / SITES);
+                lsh.resize((size_t)width * 8, 0);
+                lane_shift = std::move(lsh);
+                column.assign((size_t)width * SITES, -1);
+                for (int j = 0; j < used; ++j) column[next_rb[group[j]][info_bit[j]]++] = informative[j];
+            } else {
+                has_lane_shift = false;
+                lane_shift.clear();
+                array<int, RATES> count{}, next;
+                for (uint8_t r : group) ++count[r];
+                from = {};
+                for (int r = 0; r < RATES; ++r) { from[r + 1] = from[r] + (count[r] + GROUP - 1) / GROUP; next[r] = from[r] * GROUP; }
+                width = std::max(1, (from[RATES] * GROUP + SITES - 1) / SITES);
+                column.assign((size_t)width * SITES, -1);
+                for (int j = 0; j < used; ++j) column[next[group[j]]++] = informative[j];
+            }
+        } else {
+            array<int, RATES> count{}, next;
+            for (uint8_t r : group) ++count[r];
+            from = {};
+            for (int r = 0; r < RATES; ++r) { from[r + 1] = from[r] + (count[r] + GROUP - 1) / GROUP; next[r] = from[r] * GROUP; }
+            width = std::max(1, (from[RATES] * GROUP + SITES - 1) / SITES);
+            column.assign((size_t)width * SITES, -1);
+            for (int j = 0; j < used; ++j) column[next[group[j]]++] = informative[j];
+        }
         // Growth and inward() acquire the packed terminals on first use,
         // after the previous phase has surrendered its working set.
-        if constexpr (S > 4) if (compact()) { leaves.clear(); return; }
+        if (compact()) { leaves.clear(); return; }
         leaves.size((size_t)n * width);
 #ifdef _OPENMP
         #pragma omp parallel for schedule(static)
@@ -999,10 +1626,11 @@ template<int S> struct Fitch {
         }
     }
     template<class X> CLADON_INLINE Length length_impl(const Fitch& q) {
-        Length sum = Sets::template Kernel<X>::conflicts(q.msg[0], q.msg[1], q.width);
+        const uint8_t* lsh = q.lshift_ptr();
+        Length sum = Sets::template Kernel<X>::conflicts(q.msg[0], q.msg[1], q.width, lsh);
         for (int k = 0; k <= q.g.E; ++k) {
             const int d = q.g.order[k];
-            if (q.g.src[d] >= q.n) sum += Sets::template Kernel<X>::conflicts(q.msg[q.g.child[d][0]], q.msg[q.g.child[d][1]], q.width);
+            if (q.g.src[d] >= q.n) sum += Sets::template Kernel<X>::conflicts(q.msg[q.g.child[d][0]], q.msg[q.g.child[d][1]], q.width, lsh);
         }
         return sum;
     }
@@ -1023,14 +1651,15 @@ template<int S> struct Fitch {
         }
     }
     template<class X> CLADON_INLINE void merge_impl(Word* o, const Word* x, const Word* y, int width) { Sets::template Kernel<X>::merge(o, x, y, width); }
-    template<class X> CLADON_INLINE int conflicts_impl(const Word* x, const Word* y, int width) { return Sets::template Kernel<X>::conflicts(x, y, width); }
+    template<class X> CLADON_INLINE int conflicts_impl(const Word* x, const Word* y, int width, const uint8_t* lsh) { return Sets::template Kernel<X>::conflicts(x, y, width, lsh); }
 #define CLADON_THREE(NAME, RESULT, PARAMS, ARGS) \
+    CLADON_POPCNT RESULT NAME##_packed PARAMS { return NAME##_impl<Packed> ARGS; } \
     CLADON_ZMM RESULT NAME##_zmm PARAMS { return NAME##_impl<Full> ARGS; } \
     CLADON_YMM RESULT NAME##_ymm PARAMS { return NAME##_impl<Half> ARGS; } \
     static RESULT NAME##_base PARAMS { return NAME##_impl<Half> ARGS; } \
-    static RESULT NAME PARAMS { return zmm_cpu() ? NAME##_zmm ARGS : ymm_cpu() ? NAME##_ymm ARGS : NAME##_base ARGS; }
+    static RESULT NAME PARAMS { return packed_cpu() ? NAME##_packed ARGS : zmm_cpu() ? NAME##_zmm ARGS : ymm_cpu() ? NAME##_ymm ARGS : NAME##_base ARGS; }
     CLADON_THREE(merge, void, (Word* o, const Word* x, const Word* y, int width), (o, x, y, width))
-    CLADON_THREE(conflicts, int, (const Word* x, const Word* y, int width), (x, y, width))
+    CLADON_THREE(conflicts, int, (const Word* x, const Word* y, int width, const uint8_t* lsh = nullptr), (x, y, width, lsh))
     CLADON_THREE(both_ways, void, (Fitch& q), (q))
     CLADON_THREE(length, Length, (const Fitch& q), (q))
     CLADON_THREE(seen, void, (Fitch& q), (q))
@@ -1040,10 +1669,12 @@ template<int S> struct Fitch {
 
     void refresh(const Tree& t) {
         g.reset(t);
-        if constexpr (S > 4) if (compact()) {
-            promote();
-            if (promoted()) local_messages(*this);
-            else inward();
+        if (compact()) {
+            if constexpr (S > 4) {
+                promote();
+                if (promoted()) { local_messages(*this); return; }
+            }
+            inward();
             return;
         }
         both_ways(*this);
@@ -1052,7 +1683,7 @@ template<int S> struct Fitch {
     // Count the descendants and form the regional midpoint unions.
     void survey() {
         if constexpr (S > 4) if (promoted()) { local_bounds(*this, nullptr); return; }
-        if constexpr(S>4)if(compact()){if(fixed_rows.where.empty())outward();summarize(nullptr);return;}
+        if (compact()) { if (fixed_rows.where.empty()) outward(); summarize(nullptr); return; }
         taxa.assign(2 * g.E, 1);
         for (int d : g.order) if (g.src[d] >= n) taxa[d] = taxa[g.child[d][0]] + taxa[g.child[d][1]];
         catalogue();
@@ -1088,6 +1719,7 @@ template<int S> struct ParsimonyKernels {
         const Graph& g = f.g;
         const auto [a, b] = g.child[d ^ 1];
         const int W = f.width, classes = f.classes;
+        const uint8_t* lsh = f.lshift_ptr();
         if constexpr (Small) mem.block.size((size_t)W*7);
         auto message=[&](int id,int slot) __attribute__((always_inline)) -> const Word* {
             if constexpr (Small) return f.incoming(id,mem.block.get()+(size_t)slot*W);
@@ -1098,7 +1730,7 @@ template<int S> struct ParsimonyKernels {
             else return f.at(id,0);
         };
         const Word* x=message(d,0);
-        mem.home.size(W); mem.tmp.size(2 * W);
+        mem.home.size(W); mem.tmp.size(4 * W);
         Lanes *home = mem.home.get(), *tmp = mem.tmp.get();
         if constexpr (Local) K::match(home, x, message(d^1,3), W, f.local_words.data());
         else K::match(home, x, message(d^1,3), W);
@@ -1109,9 +1741,19 @@ template<int S> struct ParsimonyKernels {
                 return &mem.material;
             } else return f.from.data();
         }();
-        auto restored = [&](const Word* a, const Word* b) {
+        auto restored = [&](const Word* a, const Word* b) __attribute__((always_inline)) {
             if constexpr (std::is_same_v<Sets, Masks<S>>) return support->same(a, b);
-            else return !std::memcmp(a, b, (size_t)W * sizeof(Word));
+            else {
+                using B = typename X::B;
+                const B* pa = reinterpret_cast<const B*>(a);
+                const B* pb = reinterpret_cast<const B*>(b);
+                const size_t n_vec = (size_t)W * sizeof(Word) / sizeof(B);
+                for (size_t i = 0; i < n_vec; ++i) {
+                    const B diff = pa[i] ^ pb[i];
+                    for (size_t l = 0; l < sizeof(B) / 8; ++l) if (diff[l]) return false;
+                }
+                return true;
+            }
         };
         auto propagate = [&](Word* out, const Word* a, const Word* b) __attribute__((always_inline)) {
             if constexpr (std::is_same_v<Sets, Masks<S>>) {
@@ -1142,22 +1784,47 @@ template<int S> struct ParsimonyKernels {
                     if (mem.wanted && !f.many[k]) { k = a.end; continue; }
                     const auto limit = [&]() __attribute__((always_inline)) {
                         Bound best{};
-                        K::reach(x, region(k), nullptr, nullptr, home, W, classes, support, tmp, best.saved, best.lost);
+                        K::reach(x, region(k), nullptr, nullptr, home, W, classes, support, tmp, best.saved, best.lost, lsh);
                         return best;
                     };
                     if ((!mem.wanted || f.many[k] > 1) && skip(a.edge, limit)) { k = a.end; continue; }
+                    if constexpr (Small && S <= 4) {
+                        if (!f.a.has_iupac && (!mem.wanted || (mem.wanted[a.below[0]] && mem.wanted[a.below[1]]))) {
+                            const Word* rw = f.core(a.edge, mem.block.get() + 3 * (size_t)W);
+                            const Word* b0 = f.endpoint(a.below[0], mem.block.get() + 4 * (size_t)W);
+                            const Word* b1 = f.endpoint(a.below[1], mem.block.get() + 5 * (size_t)W);
+                            Hit h0{a.below[0], a.edge, {}, {}}, h1{a.below[1], a.edge, {}, {}};
+                            K::score_pair(x, rw, b0, b1, home, W, classes, support, tmp, h0, h1, lsh);
+                            emit(h0);
+                            emit(h1);
+                            ++k;
+                            continue;
+                        }
+                    }
                     const Word* root = nullptr;
                     for (int j = 0; j < 2; ++j) {
                         if (mem.wanted && !mem.wanted[a.below[j]]) continue;
                         Hit hit{a.below[j], a.edge, {}, {}};
                         if constexpr(Small){
+                            if constexpr (S <= 4) {
+                                if (f.a.has_iupac && g.src[a.below[j]] < g.n) {
+                                    const int z = a.below[j];
+                                    const Word* w0 = message(z, 4);
+                                    const Word* w1 = message(z ^ 1, 5);
+                                    Word* mid = mem.block.get() + 6 * (size_t)W;
+                                    K::merge(mid, w0, w1, W);
+                                    K::score(x, mid, home, W, classes, support, tmp, hit.gain, hit.diff, nullptr, lsh);
+                                    emit(hit);
+                                    continue;
+                                }
+                            }
                             const Word* b=f.endpoint(a.below[j],mem.block.get()+4*(size_t)W);
                             if (!root) root = f.core(a.edge,mem.block.get()+3*(size_t)W);
-                            K::score(x,root,home,W,classes,support,tmp,hit.gain,hit.diff,b);
+                            K::score(x,root,home,W,classes,support,tmp,hit.gain,hit.diff,b,lsh);
                         } else if constexpr (Local) {
                             const int z = a.below[j];
-                            K::score(x, f.msg[z], home, W, classes, support, tmp, hit.gain, hit.diff, f.msg[z ^ 1]);
-                        } else K::score(x,f.at(k,j+1),home,W,classes,support,tmp,hit.gain,hit.diff);
+                            K::score(x, f.msg[z], home, W, classes, support, tmp, hit.gain, hit.diff, f.msg[z ^ 1], lsh);
+                        } else K::score(x,f.at(k,j+1),home,W,classes,support,tmp,hit.gain,hit.diff,nullptr,lsh);
                         emit(hit);
                     }
                     ++k;
@@ -1172,27 +1839,25 @@ template<int S> struct ParsimonyKernels {
             if (first >= 0) {
                 const auto bound = [&]() __attribute__((always_inline)) {
                     Bound most{};
-                    K::template reach<true>(x, region(first), above, original, home, W, classes, support, tmp, most.saved, most.lost);
+                    K::template reach<true>(x, region(first), above, original, home, W, classes, support, tmp, most.saved, most.lost, lsh);
                     return most;
                 };
                 if (skip(y, bound)) continue;
             }
             const auto kids = g.child[y];
             const Word* around[2]={message(kids[0],5),message(kids[1],6)};
-            if constexpr (std::is_same_v<Sets, Masks<S>>) {
-                if (!mem.wanted || (mem.wanted[kids[0]] && mem.wanted[kids[1]])) {
-                    Word* out[2]{};
-                    for (int i = 0; i < 2; ++i)
-                        if (g.src[kids[i]] >= g.n) out[i] = mem.at(2 * depth + i, W);
-                    Hit l{kids[0], y, {}, {}}, r{kids[1], y, {}, {}};
-                    K::siblings(out[0], out[1], x, above, around[0], around[1],
-                                home, classes, support, l, r);
-                    emit(l);
-                    if (g.src[kids[0]] >= g.n) mem.stack.push_back({kids[0], depth + 1, out[0]});
-                    emit(r);
-                    if (g.src[kids[1]] >= g.n) mem.stack.push_back({kids[1], depth + 1, out[1]});
-                    continue;
-                }
+            if (!mem.wanted || (mem.wanted[kids[0]] && mem.wanted[kids[1]])) {
+                Word* out[2]{};
+                for (int i = 0; i < 2; ++i)
+                    if (g.src[kids[i]] >= g.n) out[i] = mem.at(2 * depth + i, W);
+                Hit l{kids[0], y, {}, {}}, r{kids[1], y, {}, {}};
+                K::siblings(out[0], out[1], x, above, around[0], around[1],
+                            home, W, classes, support, tmp, l, r, lsh);
+                emit(l);
+                if (g.src[kids[0]] >= g.n) mem.stack.push_back({kids[0], depth + 1, out[0]});
+                emit(r);
+                if (g.src[kids[1]] >= g.n) mem.stack.push_back({kids[1], depth + 1, out[1]});
+                continue;
             }
             for (int i = 0; i < 2; ++i) {
                 const int z = kids[i];
@@ -1201,7 +1866,7 @@ template<int S> struct ParsimonyKernels {
                 if (mem.wanted && !mem.wanted[z]) propagate(out, above, around[1-i]);
                 else {
                     Hit hit{z, y, {}, {}};
-                    K::cross(out, x, above, around[1-i], around[i], home, W, classes, support, tmp, hit.gain, hit.diff);
+                    K::cross(out, x, above, around[1-i], around[i], home, W, classes, support, tmp, hit.gain, hit.diff, lsh);
                     emit(hit);
                 }
                 if (g.src[z] >= g.n) mem.stack.push_back({z, depth + 1, out});
@@ -1211,7 +1876,7 @@ template<int S> struct ParsimonyKernels {
     template<class X, class Skip, class Emit>
     CLADON_INLINE void scan_impl(const Fitch<S>& f,int d,Arena& mem,Skip& skip,Emit& emit){
         if constexpr (S > 4) if (f.promoted()) { walk<X, false, true>(f, d, mem, skip, emit); return; }
-        if constexpr(S>4)if(f.compact()){walk<X,true>(f,d,mem,skip,emit);return;}
+        if (f.compact()) { walk<X, true>(f, d, mem, skip, emit); return; }
         walk<X,false>(f,d,mem,skip,emit);
     }
     template<class Skip, class Emit> CLADON_POPCNT void scan_packed(const Fitch<S>& f, int d, Arena& mem, Skip& skip, Emit& emit) { scan_impl<Packed>(f, d, mem, skip, emit); }
@@ -1287,10 +1952,13 @@ template<int S> struct ParsimonyKernels {
                 assign(next, n / 2, n);
             }
         }
-        Growth(int n, int w, const vector<Word*>& d, size_t cache = std::numeric_limits<size_t>::max()) : width(w), direction(d), joined(w), which(2 * n - 3), right(2 * n - 3), groups(1),
+        const uint8_t* lsh = nullptr;
+        Growth(int n, int w, const vector<Word*>& d, size_t cache = std::numeric_limits<size_t>::max(), const uint8_t* lsh_in = nullptr) : width(w), direction(d), joined(w), which(2 * n - 3), right(2 * n - 3), groups(1),
             tree((size_t)(1 + (2 * n - 3) / (capacity / 2)) * w) {
             size_t pages = 1 + size_t(2 * n - 3) / (capacity / 2);
-            while (pages > 1 && pages > cache / sizeof(Word) / w) {
+            (void)cache;
+            lsh = lsh_in;
+            while (pages > 64) {
                 pages = 1 + pages / (capacity / 2);
                 directory.emplace_back(pages * w);
             }
@@ -1316,18 +1984,16 @@ template<int S> struct ParsimonyKernels {
         template<int Rows = rows_per_end>
         const Word* get(int d, Word* temp) const {
             if (direction[d]) return direction[d];
-            if constexpr (S > 4) {
-                const int u = source[d];
-                if (u < states->n) return states->template leaf<false>(u, temp);
-                if constexpr (Rows > 1) {
-                    const Word* a = nullptr;
-                    for (int x : arcs[u]) if (x != d) {
-                        if (!a) a = get<Rows - 1>(x ^ 1, temp);
-                        else {
-                            const auto* b = get<Rows - 1>(x ^ 1, temp + width);
-                            Fitch<S>::merge(temp, a, b, width);
-                            return temp;
-                        }
+            const int u = source[d];
+            if (u < states->n) return states->template leaf<false>(u, temp);
+            if constexpr (Rows > 1) {
+                const Word* a = nullptr;
+                for (int x : arcs[u]) if (x != d) {
+                    if (!a) a = get<Rows - 1>(x ^ 1, temp);
+                    else {
+                        const auto* b = get<Rows - 1>(x ^ 1, temp + width);
+                        Fitch<S>::merge(temp, a, b, width);
+                        return temp;
                     }
                 }
             }
@@ -1414,13 +2080,14 @@ template<int S> struct ParsimonyKernels {
         }
         static bool ahead(Place a, Place b) { return a.cost != b.cost ? a.cost < b.cost : a.edge < b.edge; }
         vector<int> cost;
+        int active_top_level = 0;
         template<class X, bool Flat> CLADON_INLINE Place nearest_range(Growth& q, const Word* x, int first, int last, int seed) {
             using K = typename Sets::template Kernel<X>;
-            const int level = Flat ? 0 : (int)q.directory.size();
+            const int level = Flat ? 0 : q.active_top_level;
             if (seed < 0) {
                 Place pick{std::numeric_limits<int>::max(), std::numeric_limits<int>::max()};
                 for (int i = first; i < last; ++i) {
-                    q.cost[i] = K::conflicts(q.summary(level, i), x, q.width);
+                    q.cost[i] = K::conflicts(q.summary(level, i), x, q.width, q.lsh);
                     if (ahead({q.cost[i], i}, pick)) pick = {q.cost[i], i};
                 }
                 return pick;
@@ -1436,7 +2103,7 @@ template<int S> struct ParsimonyKernels {
                     const int z = v.edges[j];
                     const auto* left = Flat ? q.direction[2 * z] : q.get(2 * z, buffer);
                     const auto* right = Flat ? q.direction[2 * z + 1] : q.get(2 * z + 1, extra);
-                    const Place p{K::insertion(x, left, right, q.width), z};
+                    const Place p{K::insertion(x, left, right, q.width, q.lsh), z};
                     if (ahead(p, best)) best = p;
                 }
             };
@@ -1448,7 +2115,7 @@ template<int S> struct ParsimonyKernels {
                 Place pick{std::numeric_limits<int>::max(), std::numeric_limits<int>::max()};
                 for (int j = 0; j < page.size; ++j) {
                     const int i = page.edges[j];
-                    const Place candidate{K::conflicts(x, q.summary(h - 1, i), q.width), i};
+                    const Place candidate{K::conflicts(x, q.summary(h - 1, i), q.width, q.lsh), i};
                     if (ahead(candidate, pick)) pick = candidate;
                 }
                 chosen = pick.edge; minimum = pick.cost;
@@ -1471,7 +2138,7 @@ template<int S> struct ParsimonyKernels {
                     auto& top = stack[h];
                     if (top.index == top.page->size) { ++h; continue; }
                     const int j = top.page->edges[top.index++];
-                    const int bound = K::conflicts(x, q.summary(h - 1, j), q.width);
+                    const int bound = K::conflicts(x, q.summary(h - 1, j), q.width, q.lsh);
                     if (h == 1) { if (j != chosen) refine(j, bound); continue; }
                     const auto& child = q.group(h - 1, j);
                     if (ahead({bound, child.least}, best)) stack[--h] = {&child, 0};
@@ -1486,40 +2153,48 @@ template<int S> struct ParsimonyKernels {
         Place nearest(const Word* x, [[maybe_unused]] int count) {
             (void)count;
             rebuild();
-            const size_t roots = directory.empty() ? groups.size() : directory.back().page.size();
+            active_top_level = (int)directory.size();
+            const int want_par = 4 * std::max(1, workers());
+            while (active_top_level > 0 && directory[active_top_level - 1].page.size() < (size_t)want_par) --active_top_level;
+            const size_t roots = active_top_level ? directory[active_top_level - 1].page.size() : groups.size();
             cost.resize(roots);
             Place best{std::numeric_limits<int>::max(), std::numeric_limits<int>::max()}, seed = best;
             // The flat in-cache representation has neither a parent lookup
             // nor an absent side. Specialize once, outside the scoring loop.
-            const bool direct = directory.empty() && !temporary.get();
+            const bool direct = !active_top_level && !temporary.get();
             using Run = Place (*)(Growth&, const Word*, int, int, int);
             const auto run = direct
                 ? (packed_cpu() ? static_cast<Run>(choose_packed<true>) : zmm_cpu() ? static_cast<Run>(choose_zmm<true>) : ymm_cpu() ? static_cast<Run>(choose_ymm<true>) : static_cast<Run>(choose_base<true>))
                 : (packed_cpu() ? static_cast<Run>(choose_packed<false>) : zmm_cpu() ? static_cast<Run>(choose_zmm<false>) : ymm_cpu() ? static_cast<Run>(choose_ymm<false>) : static_cast<Run>(choose_base<false>));
+            if (roots < 16 || (size_t)count * width * sizeof(Word) <= (64ULL << 10)) {
+                seed = run(*this, x, 0, (int)roots, -1);
+                best = run(*this, x, 0, (int)roots, seed.edge);
+            } else {
+                const int cap_w = std::min(workers(), 256);
+                Place loc_seed[256], loc_best[256];
+                for (int w = 0; w < cap_w; ++w) loc_seed[w] = loc_best[w] = best;
 #ifdef _OPENMP
-            #pragma omp parallel if ((size_t)count * width * S > 32768)
+                #pragma omp parallel num_threads(cap_w)
 #endif
-            {
-                const size_t id = worker();
+                {
+                    const size_t id = worker();
 #ifdef _OPENMP
-                const size_t nt = omp_get_num_threads();
+                    const size_t nt = omp_get_num_threads();
 #else
-                const size_t nt = 1;
+                    const size_t nt = 1;
 #endif
-                const int begin = (int)(id * roots / nt), end = (int)((id + 1) * roots / nt);
-                const auto s = run(*this, x, begin, end, -1);
+                    const int begin = (int)(id * roots / nt), end = (int)((id + 1) * roots / nt);
+                    if (begin < end) loc_seed[id] = run(*this, x, begin, end, -1);
 #ifdef _OPENMP
-                #pragma omp critical
+                    #pragma omp barrier
+                    #pragma omp single
 #endif
-                if (ahead(s, seed)) seed = s;
-#ifdef _OPENMP
-                #pragma omp barrier
-#endif
-                const auto p = run(*this, x, begin, end, seed.edge);
-#ifdef _OPENMP
-                #pragma omp critical
-#endif
-                if (ahead(p, best)) best = p;
+                    {
+                        for (size_t w = 0; w < nt; ++w) if (ahead(loc_seed[w], seed)) seed = loc_seed[w];
+                    }
+                    if (begin < end) loc_best[id] = run(*this, x, begin, end, seed.edge);
+                }
+                for (int w = 0; w < cap_w; ++w) if (ahead(loc_best[w], best)) best = loc_best[w];
             }
             return best;
         }
@@ -1527,6 +2202,9 @@ template<int S> struct ParsimonyKernels {
 };
 
 #undef CLADON_POPCNT
+#if CLADON_X86
+#undef CLADON_POPCNT_INLINE
+#endif
 
 } // namespace pathml
 } // namespace cladon

@@ -262,14 +262,14 @@ int main() {
         exe = os.path.join(td, "guards")
         open(src, "w").write(cpp)
         ubsan_cmd = [
-            "g++", "-O1", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-unknown-pragmas", "-Wno-unused-function",
+            "g++", "-O1", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-unknown-pragmas", "-Wno-unused-function", "-Wno-psabi",
             "-D_GLIBCXX_DEBUG", "-fsanitize=undefined", "-fno-sanitize-recover=all",
             f"-I{NATIVE}", src, "-o", exe,
         ]
         r_ub = subprocess.run(ubsan_cmd, capture_output=True, text=True)
-        if r_ub.returncode != 0 and "ubsan" in (r_ub.stderr + r_ub.stdout).lower():
+        if r_ub.returncode != 0 and any(k in (r_ub.stderr + r_ub.stdout).lower() for k in ("ubsan", "cannot find -l", "libubsan")):
             subprocess.run(
-                ["g++", "-O2", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-unknown-pragmas", "-Wno-unused-function",
+                ["g++", "-O2", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-unknown-pragmas", "-Wno-unused-function", "-Wno-psabi",
                  "-D_GLIBCXX_DEBUG", f"-I{NATIVE}", src, "-o", exe],
                 check=True, capture_output=True, text=True,
             )

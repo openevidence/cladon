@@ -182,7 +182,7 @@ try:
     with warnings.catch_warnings(record=True) as ws_t:
         warnings.simplefilter('always')
         tr = cladon.Cladon(device='cuda').infer_tree(msa)
-    assert any(issubclass(w.category, UserWarning) and 'CUDA' in str(w.message) for w in ws_t), [str(w.message) for w in ws_t]
+    assert any(issubclass(w.category, UserWarning) and 'cuda' in str(w.message).lower() for w in ws_t), [str(w.message) for w in ws_t]
     assert tr.newick.endswith(';')
 finally:
     eng._load_cuda_tree = orig_load

@@ -1,5 +1,7 @@
 #pragma once
+#include <atomic>
 #include <functional>
+#include <thread>
 // =================================================================================================
 // Likelihood engine of the tree search: the likelihood of a tree with the slope of every branch, and the exact profile of many
 // rearrangements of it (value, scores and curvature of log L(candidate) - log L(tree)).
@@ -291,7 +293,6 @@ template<int S> struct TreeEngine {
         AlignedArray<float> slab, site, sum;
         float *msg = nullptr, *ref = nullptr;
         float *in = nullptr, *out = nullptr, *over = nullptr, *wait = nullptr, *slope = nullptr, *joint = nullptr;
-        vector<double> slope_sum, joint_sum;          // plain std::vector inside OpenMP loops (zero mmap_lock contention)
         static size_t align16(size_t n) { return (n + 15) & ~size_t(15); }
         // The alignment sweep and the candidate sweep never nest. The
         // former lays its per-worker arrays out in the same buffer as
@@ -320,8 +321,6 @@ template<int S> struct TreeEngine {
         }
         void release() {
             slab.clear(); site.clear(); sum.clear();
-            slope_sum.clear(); slope_sum.shrink_to_fit();
-            joint_sum.clear(); joint_sum.shrink_to_fit();
             msg = ref = in = out = over = wait = slope = joint = nullptr;
         }
     };
@@ -358,7 +357,10 @@ template<int S> struct TreeEngine {
 
     vector<int> site;                                 // pattern at every position; patterns that need the same rate categories are neighbours
     vector<float> count;                              // how often it occurs; 0 where the last block is not full
-    Array<uint8_t> tips;                              // states by block and taxon
+    static constexpr size_t TIP_BYTES = (S == 4) ? (W / 2) : W;
+    static constexpr uint8_t TIP_EMPTY = (S == 4) ? 0x44u : (uint8_t)S;
+    uint8_t tip_empty_byte() const { return (S == 4 && data.has_iupac) ? 0xFFu : TIP_EMPTY; }
+    Array<uint8_t> tips;                              // states by block and taxon (4-bit packed for DNA)
     vector<uint8_t> mask;                             // rate categories that carry posterior mass, by block
     vector<uint8_t> modal;                            // most probable rate category of every site pattern
     AlignedArray<float> weight;                       // posterior probability of every rate, [block][rate][site]
@@ -376,11 +378,18 @@ template<int S> struct TreeEngine {
     WorkSpace scratch;
     Array<double> all_slopes, eval_joint;     // hoisted L-BFGS buffers (zero per-call mmap churn)
 
+    void allocate_tips() {
+        tips.resize((size_t)blocks() * data.n * TIP_BYTES, tip_empty_byte());
+    }
     explicit TreeEngine(const Data<S>& d)
-        : data(d), table(min_branch_len(d.m)), flux((RATES + 1) * M), site(d.p), tips((size_t)blocks() * d.n * W, S), mask(blocks(), (1 << RATES) - 1), modal(d.p, 0),
+        : data(d), table(min_branch_len(d.m)), flux((RATES + 1) * M), site(d.p), mask(blocks(), (1 << RATES) - 1), modal(d.p, 0),
           weight((size_t)blocks() * RATES * W), arena(std::max(workers(), RATES)) {
         std::iota(site.begin(), site.end(), 0);
-        place_sites();
+        const size_t dense_fitch_bytes = ((size_t)d.n + 6 * (size_t)(d.n - 2)) * (size_t)std::max(1, (d.p + 511) / 512) * ((S <= 4) ? 256u : 64u);
+        if (dense_fitch_bytes <= survey_bytes()) {
+            allocate_tips();
+            place_sites();
+        }
     }
     void release_scratch() {
         for (Arena& w : arena) w.release();
@@ -404,14 +413,78 @@ template<int S> struct TreeEngine {
     // Sites
     // ---------------------------------------------------------------------------------------------
     void place_sites() {
-        count.assign((size_t)blocks() * W, 0.0f);
-        for (int c = 0; c < data.p; ++c) count[c] = (float)data.weight[site[c]];
+        if (tips.empty()) allocate_tips();
+        const int nb = blocks(), n = data.n, p = data.p;
+        count.assign((size_t)nb * W, 0.0f);
+        for (int c = 0; c < p; ++c) count[c] = (float)data.weight[site[c]];
+        constexpr int VTILE = 64;
+        const int n_vtiles = (n + VTILE - 1) / VTILE;
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(static)
+        #pragma omp parallel if ((size_t)n * p > 16384)
 #endif
-        for (int b = 0; b < blocks(); ++b)
-            for (int v = 0; v < data.n; ++v)
-                for (int j = 0; j < W && b * W + j < data.p; ++j) tips[((size_t)b * data.n + v) * W + j] = data.code(v, site[b * W + j]);
+        {
+            vector<uint8_t> row_dec((size_t)std::max(1, p));
+            vector<uint64_t> tile_u64((S == 4) ? ((size_t)std::max(1, nb) * VTILE) : 1u);
+#ifdef _OPENMP
+            #pragma omp for schedule(static)
+#endif
+            for (int vt = 0; vt < n_vtiles; ++vt) {
+                const int v0 = vt * VTILE, v1 = std::min(n, v0 + VTILE), vc = v1 - v0;
+                if constexpr (S == 4) {
+                    const uint64_t pad_pk = data.has_iupac ? ~uint64_t(0) : 0x4444444444444444ULL;
+                    for (int vi = 0; vi < vc; ++vi) {
+                        data.decode_row_codes(v0 + vi, row_dec.data());
+                        if (!data.has_iupac) {
+                            for (int b = 0; b < nb; ++b) {
+                                const int s0 = b * W;
+                                uint64_t pk = pad_pk;
+                                if (s0 + W <= p) {
+                                    pk = 0;
+                                    for (int j = 0; j < W; ++j)
+                                        pk |= uint64_t(row_dec[site[s0 + j]] & 15u) << (4 * j);
+                                } else {
+                                    for (int j = 0; j < W && s0 + j < p; ++j) {
+                                        const int sj = site[s0 + j];
+                                        if (sj >= 0) {
+                                            const uint64_t c = row_dec[sj] & 15u;
+                                            pk = (pk & ~(uint64_t(15u) << (4 * j))) | (c << (4 * j));
+                                        }
+                                    }
+                                }
+                                tile_u64[(size_t)b * vc + vi] = pk;
+                            }
+                        } else {
+                            for (int b = 0; b < nb; ++b) {
+                                const int s0 = b * W;
+                                uint64_t pk = pad_pk;
+                                for (int j = 0; j < W && s0 + j < p; ++j) {
+                                    const int sj = site[s0 + j];
+                                    if (sj >= 0) {
+                                        const uint64_t nib = Data<4>::to_dna_nibble(row_dec[sj], true) & 15u;
+                                        pk = (pk & ~(uint64_t(15u) << (4 * j))) | (nib << (4 * j));
+                                    }
+                                }
+                                tile_u64[(size_t)b * vc + vi] = pk;
+                            }
+                        }
+                    }
+                    for (int b = 0; b < nb; ++b)
+                        std::memcpy(tips.data() + ((size_t)b * n + v0) * sizeof(uint64_t), tile_u64.data() + (size_t)b * vc, (size_t)vc * sizeof(uint64_t));
+                } else {
+                    for (int vi = 0; vi < vc; ++vi) {
+                        const int v = v0 + vi;
+                        data.decode_row_codes(v, row_dec.data());
+                        for (int b = 0; b < nb; ++b) {
+                            uint8_t* dst = tips.data() + ((size_t)b * n + v) * W;
+                            for (int j = 0; j < W; ++j) {
+                                const int sj = (b * W + j < p) ? site[b * W + j] : -1;
+                                dst[j] = (sj >= 0) ? row_dec[sj] : (uint8_t)S;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         clear_absence();
         ++sites_ver;
     }
@@ -531,6 +604,7 @@ template<int S> struct TreeEngine {
 
 
     void set(const Tree& t, const Model<S>& m) {
+        if (tips.empty()) place_sites();
         const int E = (int)t.edges.size();
         bool same = (int)tu.size() == E, still = same;
         for (int e = 0; same && e < E; ++e) same = t.edges[e].u == tu[e] && t.edges[e].v == tv[e];
@@ -706,7 +780,26 @@ template<int S> struct TreeEngine {
             return {(uint8_t)(n-b.n), (uint8_t)(leaf^b.leaf)};
         }
     };
+    static constexpr int S_DIM = S;
     static constexpr int SERIES=(S+1+W-1)/W, STRIP=SERIES*W, ATOMS=(S*2+1)*STRIP;
+    int total_p() const { return data.p; }
+    int total_m() const { return data.m; }
+    const vector<int>& total_weights() const { return data.weight; }
+    void reset_resamp_cache() {
+#ifdef CLADON_CUDA
+        gpu.cached_resamp_ptr = nullptr;
+#endif
+    }
+    template<class Resamp>
+    void resample_sum(Resamp& resampled, const float* x_ptr, int rows, int draws, AlignedArray<float>& sum, bool full_row) {
+#ifdef CLADON_CUDA
+        (void)full_row;
+        gpu.run_resample_sum(resampled, x_ptr, rows, draws, sum);
+#else
+        (void)draws;
+        if (full_row) resampled.sum(x_ptr, rows, sum);
+#endif
+    }
     struct Blank { float y[S], dy[S]; int exponent; int source=-1; float* states=nullptr; };
     vector<Origin> absent;
     array<vector<Blank>, RATES> constant;
@@ -727,17 +820,22 @@ template<int S> struct TreeEngine {
         inspected = true;
         const size_t stride = 2 * (size_t)g.E, nb = blocks();
         if (nb < 2 || stride * (nb * sizeof(Origin) + RATES * sizeof(Blank)) > reusable() * sizeof(float)) return false;
-        uint8_t empty[W]; std::fill_n(empty, W, (uint8_t)S);
+        uint8_t empty[TIP_BYTES]; std::fill_n(empty, TIP_BYTES, TIP_EMPTY);
         // A serial record of every directed message has to be paid for
         // by the repeated projections on all workers. Count those uses
         // in units of one empty message, never in support or likelihood.
         if (nb <= (size_t)workers()) return false;
+        const uint64_t emp_u64 = (S == 4 && data.has_iupac) ? ~uint64_t(0) : 0x4444444444444444ULL;
+        auto is_empty_tip = [&](size_t idx) -> bool {
+            if constexpr (S == 4) { uint64_t pk; std::memcpy(&pk, tips.data() + idx * 8, sizeof(pk)); return pk == emp_u64; }
+            else return !std::memcmp(tips.data() + idx * W, empty, W);
+        };
         size_t empty_rows = 0;
 #ifdef _OPENMP
         #pragma omp parallel for schedule(static) reduction(+:empty_rows)
 #endif
         for (size_t k = 0; k < nb * g.n; ++k)
-            empty_rows += !std::memcmp(tips.data() + k * W, empty, W);
+            empty_rows += is_empty_tip(k);
         if (empty_rows <= (size_t)g.n * workers()) return false;
         absent.resize(nb * stride);
 #ifdef _OPENMP
@@ -747,7 +845,7 @@ template<int S> struct TreeEngine {
             auto* v = absent.data() + b * stride;
             for (int d : order) {
                 const int u = g.src[d];
-                if (u < g.n) v[d] = !std::memcmp(tips.data() + ((size_t)b * g.n + u) * W, empty, W)
+                if (u < g.n) v[d] = is_empty_tip((size_t)b * g.n + u)
                                       ? Origin{} : Origin{1,(uint8_t)u};
                 else v[d] = v[g.child[d][0]] + v[g.child[d][1]];
             }
@@ -923,21 +1021,69 @@ template<int S> struct TreeEngine {
                 for (int b = 0; b < B; ++b) for (int h = 0; h < H; ++h) y[(i + b) * H + h] = s[b][h];
             }
         }
-        CLADON_INLINE void states(const TreeEngine& q, int v, int start, I* st) {
+        // Observed codes of a taxon at the sites of a block. True if any stands for two or three bases (codes 16..31).
+        CLADON_INLINE bool states(const TreeEngine& q, int v, int start, I* st) {
             if (start < 0) {
                 const int key=-start-2;
                 if (key >= 0 && v==key/SERIES) {
                     for(int j=0;j<W;++j) st[j/N][j%N]=std::min(S,(key%SERIES)*W+j);
                 } else for (int h=0;h<H;++h) st[h]=I{}+S;
+                return false;
+            }
+            int32_t x[W];
+            if constexpr (S == 4) {
+                uint64_t pk; std::memcpy(&pk, q.tips.data() + ((size_t)(start / W) * q.data.n + (size_t)v) * 8, sizeof(pk));
+                if (q.data.has_iupac) {
+                    // Sixteen sets of bases, never empty. Unless one holds two or three bases, all become codes at once: 0..3, or 4 for any.
+                    constexpr uint64_t ONE = 0x1111111111111111ULL;
+                    const uint64_t any = pk & (pk >> 1) & (pk >> 2) & (pk >> 3) & ONE;
+                    if (pk & (pk - ONE) & ~(any * 15)) {
+                        for (int j = 0; j < W; ++j) x[j] = Data<4>::nibble_to_code((uint8_t)((pk >> (4 * j)) & 15u));
+                        std::memcpy(st, x, sizeof x);
+                        return true;
+                    }
+                    pk = (((pk >> 1) | (pk >> 3)) & ONE & ~any) | ((((pk >> 2) | (pk >> 3)) & ONE & ~any) << 1) | (any << 2);
+                }
+                const uint64_t lo = pk & 0x0F0F0F0F0F0F0F0FULL, hi = (pk >> 4) & 0x0F0F0F0F0F0F0F0FULL;
+                if constexpr (N == 16) {
+                    typedef uint8_t V8 __attribute__((vector_size(8)));
+                    typedef uint8_t V16 __attribute__((vector_size(16)));
+                    V8 lo8, hi8;
+                    std::memcpy(&lo8, &lo, 8);
+                    std::memcpy(&hi8, &hi, 8);
+                    const V16 b16 = __builtin_shufflevector(lo8, hi8, 0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15);
+                    st[0] = __builtin_convertvector(b16, I);
+                    return false;
+                }
+                for (int j = 0; j < W / 2; ++j) {
+                    x[2 * j]     = (uint8_t)(lo >> (8 * j));
+                    x[2 * j + 1] = (uint8_t)(hi >> (8 * j));
+                }
+            } else {
+                const uint8_t* o = q.tips.data() + (size_t)start * q.data.n + (size_t)v * W;
+                for (int j = 0; j < W; ++j) x[j] = o[j];
+            }
+            std::memcpy(st, x, sizeof x);
+            return false;
+        }
+        // Columns of A chosen by the observed state of each site (supports exact 4-bit DNA IUPAC masks 16..31).
+        CLADON_INLINE void pick(F* __restrict y, const float* __restrict A, const I* st, bool sets = false) {
+            if constexpr (S == 4) if (sets) {
+                int32_t x[W];
+                std::memcpy(x, st, sizeof x);
+                float o[4 * W];
+                for (int j = 0; j < W; ++j) {
+                    const int c = x[j];
+                    if (c < 16) { for (int i = 0; i < 4; ++i) o[i * W + j] = A[i * L + c]; continue; }
+                    for (int i = 0; i < 4; ++i) {
+                        float acc = 0.0f;
+                        for (int k = 0; k < 4; ++k) if (c & (1 << k)) acc += A[i * L + k];
+                        o[i * W + j] = acc;
+                    }
+                }
+                std::memcpy(y, o, sizeof o);
                 return;
             }
-            const uint8_t* o = q.tips.data() + (size_t)start * q.data.n + (size_t)v * W;
-            int32_t x[W];
-            for (int j = 0; j < W; ++j) x[j] = o[j];
-            std::memcpy(st, x, sizeof x);
-        }
-        // Columns of A chosen by the observed state of each site.
-        CLADON_INLINE void pick(F* __restrict y, const float* __restrict A, const I* st) {
 #if defined(__GNUC__) && !defined(__clang__)
             for (int i = 0; i < S; ++i) {
                 const float* row = A + i * L;
@@ -958,8 +1104,19 @@ template<int S> struct TreeEngine {
         // For nonnegative int lanes, XOR is zero iff the codes are identical.
         // Subtracting one makes just those lanes negative.
         CLADON_INLINE I same_code(const I& x, int s) { return ((x ^ s) - 1) >> 31; }
-        // What a taxon says about each state: 1 for the one observed, or for all.
-        CLADON_INLINE void certain(F* y, const I* st) {
+        // What a taxon says about each state: 1 for the one observed, or for all (exact 4-bit DNA IUPAC masks 16..31).
+        CLADON_INLINE void certain(F* y, const I* st, bool sets = false) {
+            if constexpr (S == 4) if (sets) {
+                int32_t x[W];
+                std::memcpy(x, st, sizeof x);
+                float o[4 * W];
+                for (int j = 0; j < W; ++j) {
+                    const int m = x[j] < 4 ? 1 << x[j] : x[j] < 16 ? 15 : x[j];
+                    for (int s = 0; s < 4; ++s) o[s * W + j] = (m & (1 << s)) ? 1.0f : 0.0f;
+                }
+                std::memcpy(y, o, sizeof o);
+                return;
+            }
             const F one = F{} + 1.0f;
             for (int s = 0; s < S; ++s) for (int h = 0; h < H; ++h) y[s * H + h] = (F)((I)one & (same_code(st[h], s) | same_code(st[h], S)));
         }
@@ -1095,8 +1252,8 @@ template<int S> struct TreeEngine {
         // -----------------------------------------------------------------------------------------
         CLADON_INLINE void tip_message(const TreeEngine& q, int v, const float* A, int start, Msg& o) {
             I st[H];
-            states(q, v, start, st);
-            pick(o.f, A, st);
+            const bool sets = states(q, v, start, st);
+            pick(o.f, A, st, sets);
             for (int h = 0; h < H; ++h) o.e[h] = I{};
             normalize(o.f, o.e);
         }
@@ -1152,7 +1309,7 @@ template<int S> struct TreeEngine {
         CLADON_INLINE bool take_known(const TreeEngine& q,int start,const Blank& a,Origin tag,F* f,F* dy,I* e){
             if(!tag.n){restore(a,f,dy,e);return true;}
             if(tag.n!=1 || a.source!=tag.leaf || !a.states)return false;
-            I key[H];states(q,tag.leaf,start,key);
+            I key[H];if(states(q,tag.leaf,start,key))return false;
             for(int i=0;i<S;++i){
                 expand(a.states+STRIP*i,key,f+H*i);
                 if(dy)expand(a.states+STRIP*(S+i),key,dy+H*i);
@@ -1207,7 +1364,7 @@ template<int S> struct TreeEngine {
             const Msg& last = f[top - 1];
             F x[SH], sum[H]{}; I e[H];
             for (int h = 0; h < H; ++h) e[h] = last.e[h];
-            if (top == 1) { I st[H]; states(q, q.place[E].tip, start, st); certain(x, st); }
+            if (top == 1) { I st[H]; const bool sets = states(q, q.place[E].tip, start, st); certain(x, st, sets); }
             else { times(x, f[0].f, f[1].f); for (int h = 0; h < H; ++h) e[h] += f[0].e[h] + f[1].e[h]; }
             dot(sum, q.pi, last.f, x);
             std::memcpy(like, sum, sizeof sum);
@@ -1288,8 +1445,9 @@ template<int S> struct TreeEngine {
                     const Place& x = q.place[i];
                     const Msg& own = inward(q, in, wait, from, i);
                     I st[H]{};
+                    bool sets = false;
                     if (i == E - 1) {
-                        if (q.place[E].tip >= 0) { states(q, q.place[E].tip, start, st); certain(beyond, st); }
+                        if (q.place[E].tip >= 0) { const bool here = states(q, q.place[E].tip, start, st); certain(beyond, st, here); }
                         else times(beyond, inward(q, in, wait, from, q.place[E].below[0]).f, inward(q, in, wait, from, q.place[E].below[1]).f);
                     }
                     else if (x.crossing >= 0) put(beyond, over + (size_t)x.crossing * SH);
@@ -1298,7 +1456,7 @@ template<int S> struct TreeEngine {
                     if (x.tip >= 0 && vacant) {
                         for (auto& v : st) v = I{} + S;
                         for (auto& v : y) v = F{};
-                    } else if (x.tip >= 0) { alignas(64) float D[M]; const float* a = D; if (q.tip_slope.get()) a = q.tip_slope.get() + ((size_t)r * q.g.n + x.tip) * M; else Table::template read_for<X>(q.table, q.branch[(size_t)r * E + i], 1.0f, nullptr, D); states(q, x.tip, start, st); pick(y, a, st); for (int h = 0; h < H; ++h) { const F sc = two_pow(own.e[h]); for (int s = 0; s < S; ++s) y[s * H + h] *= sc; } }
+                    } else if (x.tip >= 0) { alignas(64) float D[M]; const float* a = D; if (q.tip_slope.get()) a = q.tip_slope.get() + ((size_t)r * q.g.n + x.tip) * M; else Table::template read_for<X>(q.table, q.branch[(size_t)r * E + i], 1.0f, nullptr, D); sets = states(q, x.tip, start, st); pick(y, a, st, sets); for (int h = 0; h < H; ++h) { const F sc = two_pow(own.e[h]); for (int s = 0; s < S; ++s) y[s * H + h] *= sc; } }
                     else {
                         if (vacant) restore(q.constant[r][q.order[i]], nullptr, y, nullptr);
                         else multiply(y, Q, own.f);
@@ -1323,7 +1481,7 @@ template<int S> struct TreeEngine {
                     slope[2 * i + 1] = total(go);
                     if (!joint) continue;
                     F below[SH];
-                    if (x.tip >= 0) { certain(below, st); for (int h = 0; h < H; ++h) k[h] *= two_pow(own.e[h]); }
+                    if (x.tip >= 0) { certain(below, st, sets); for (int h = 0; h < H; ++h) k[h] *= two_pow(own.e[h]); }
                     else {
                         const Msg &a = inward(q, in, wait, from, x.below[0]), &b = inward(q, in, wait, from, x.below[1]);
                         times(below, a.f, b.f);
@@ -1382,9 +1540,9 @@ template<int S> struct TreeEngine {
             const Input& v = q.input[k];
             if (v.tip >= 0) {
                 I st[H];
-                states(q, v.tip, start, st);
-                pick(y, A, st);
-                if (dy) pick(dy, A + M, st);
+                const bool sets = states(q, v.tip, start, st);
+                pick(y, A, st, sets);
+                if (dy) pick(dy, A + M, st, sets);
                 for (int h = 0; h < H; ++h) e[h] = I{};
             } else {
                 F x[SH];
@@ -1429,9 +1587,8 @@ template<int S> struct TreeEngine {
             if (!tag.n) {
                 x.form=Response::Scalar;x.a=a.y;x.b=a.dy;*e=I{}+a.exponent;return true;
             }
-            if(tag.n!=1 || a.source!=tag.leaf || !a.states) return false;
+            if(tag.n!=1 || a.source!=tag.leaf || !a.states || states(q,tag.leaf,start,&x.key)) return false;
             x.form=Response::Column;x.a=a.states;x.b=a.states+STRIP*S;x.stride=STRIP;
-            states(q,tag.leaf,start,&x.key);
             F k;expand(a.states+STRIP*(2*S),&x.key,&k);*e=(I)k;return true;
         }
         template<int Form,bool Tangent> CLADON_INLINE F component(const Response& x,int i){
@@ -1608,9 +1765,9 @@ template<int S> struct TreeEngine {
                     if (known_here || (!FIRST && m.t[2] != m.t[1])) M1 = trial(q, part, c, k, 2, r, A, SLOPES);
                     const int in=q.pos[m.z];
                     if constexpr(Direct){
-                        if(!write && q.input[in].tip>=0){
+                        if(!write && q.input[in].tip>=0 && !states(q,q.input[in].tip,start,&far_side.key)){
                             far_side.form=Response::Column;far_side.a=M1;far_side.b=M1+M;far_side.stride=L;
-                            states(q,q.input[in].tip,start,&far_side.key);ez[0]=I{};
+                            ez[0]=I{};
                         } else cross(q, a, q.pos[m.z], M1, start, far, SLOPES ? dfar : nullptr, ez, part.signed_ready);
                     } else cross(q, a, q.pos[m.z], M1, start, far, SLOPES ? dfar : nullptr, ez, part.signed_ready);
                 }
@@ -1877,108 +2034,87 @@ template<int S> struct TreeEngine {
         const int nb = blocks(), nw = workers(), E = g.E;
         const auto up = CLADON_PICK(up);
         const auto down = CLADON_PICK(down);
-        // Compute every forward message. After normalization a rate whose
-        // posterior is exactly zero on every observed site contributes an
-        // identically zero derivative, so its reverse pass is unnecessary.
         const float least = 0.0f;
         const size_t held = (size_t)slots * MSG;
         vector<double> part(nb, 0.0);
         if (slopes) slopes->assign((size_t)E * RATES * 2, 0.0);
         if (joint) joint->assign((size_t)E * RATES * S * S, 0.0);
-        const bool by_block = nb >= 4 * nw || nw == 1 || nb > 128;
-        const int span = (nb + 127) / 128;
-        const size_t copies = by_block && span == 1 && slopes ? RATES : 1;
+
+        // With many blocks a worker takes one block at a time, there and back, so that its messages never leave its own cache. With few, the
+        // rates of a block are shared out as well.
+        const bool by_block = nw == 1 || nb >= 4 * nw || !slopes;
         const typename Arena::Layout layout(
             std::max<size_t>(PIECE, waiting + 1) * MSG,
             (size_t)std::min(E, PIECE) * MSG,
             (size_t)bridges * S * W + 1,
             by_block ? held * RATES + 1 : 0,
-            copies * (size_t)E * 2,
-            joint ? copies * (size_t)E * S * S : 0);
+            slopes ? (size_t)E * 2 : 0,
+            joint ? (size_t)E * S * S : 0);
         const size_t team = (size_t)nw * layout.size;
-        float* const windows = scratch.begin<float>(team + (by_block ? 0 : (size_t)nb * RATES * held + 1));
-        auto add = [&](int r, const Arena& w, auto& s_sum, auto* j_sum, size_t k0 = 0) {
-            for (int i = 0; i < E; ++i) for (int k = 0; k < 2; ++k) s_sum[((size_t)i * RATES + r) * 2 + k] += w.slope[2 * (i + k0) + k];
-            if (joint) for (int i = 0; i < E; ++i) for (int k = 0; k < S * S; ++k) (*j_sum)[((size_t)i * RATES + r) * S * S + k] += w.joint[(i + k0) * S * S + k];
+        float* const windows = scratch.begin<float>(team + (by_block ? 0 : (size_t)nb * RATES * held) + 1);
+        float* const wait = windows + team;
+        vector<float> like(by_block ? 0 : (size_t)nb * RATES * W);
+        vector<int32_t> shift(like.size());
+        vector<int> active(by_block ? 0 : nb, 0);
+
+        // Sums run over the blocks in order, whatever the number of workers, so they always round alike. The branches are divided into stripes,
+        // and a block enters a stripe once the block before has left it: workers follow each other through the stripes, each with one block
+        // and one rate at hand, and nobody waits for a whole block of another's.
+        const int stripes = slopes ? std::clamp(E / 512, 1, nw) : 0;
+        struct alignas(64) Turn { std::atomic<int> block{0}; };
+        vector<Turn> turn((size_t)stripes * RATES);
+        std::atomic<int> next{0};
+        auto retire = [&](int b, int r, const Arena* w) {                     // w: null where the rate has no weight in the block
+            for (int c = 0; c < stripes; ++c) {
+                auto& now = turn[(size_t)r * stripes + c].block;
+                for (int spins = 0; now.load(std::memory_order_acquire) != b; ++spins) if (spins > 256) std::this_thread::yield();
+                const size_t i0 = (size_t)E * c / stripes, i1 = (size_t)E * (c + 1) / stripes;
+                if (w) for (size_t i = i0; i < i1; ++i) {
+                    double* d = slopes->data() + (i * RATES + r) * 2;
+                    for (int k = 0; k < 2; ++k) d[k] += w->slope[2 * i + k];
+                }
+                if (w && joint) for (size_t i = i0; i < i1; ++i) {
+                    double* d = joint->data() + (i * RATES + r) * S * S;
+                    for (int k = 0; k < S * S; ++k) d[k] += w->joint[i * S * S + k];
+                }
+                now.store(b + 1, std::memory_order_release);
+            }
         };
-        // Activity is read only from this evaluation, never from the candidate mask.
-        if (by_block) {
-            const int tasks = (nb + span - 1) / span;
 #ifdef _OPENMP
-            #pragma omp parallel
+        #pragma omp parallel num_threads(nw)
 #endif
-            {
-                Arena& w = arena[worker()];
-                // With one block per span there is exactly one float for
-                // each (edge, rate, statistic). The reference's double
-                // subtotal just widens it. Store each rate directly in the
-                // overlaid scratch instead, widening in the ordered merge.
-                const bool single = span == 1;
-                w.bind_whole(layout, windows + (size_t)worker() * layout.size);
-                float like[RATES * W]; int32_t shift[RATES * W];
-                auto &s_sum = w.slope_sum, &j_sum = w.joint_sum;
-                s_sum.resize(slopes && !single ? slopes->size() : 0);
-                j_sum.resize(joint && !single ? joint->size() : 0);
-#ifdef _OPENMP
-                #pragma omp for schedule(dynamic, 1) ordered
-#endif
-                for (int c = 0; c < tasks; ++c) {
-                    int used = 0;
-                    std::fill(s_sum.begin(), s_sum.end(), 0.0);
-                    std::fill(j_sum.begin(), j_sum.end(), 0.0);
-                    for (int b = c * span; b < std::min(nb, (c + 1) * span); ++b) {
-                        for (int r = 0; r < RATES; ++r) up(*this, w.in, w.wait + r * held, r, b * W, like + r * W, shift + r * W);
-                        int active = 0;
-                        part[b] = combine(*this, b * W, like, shift, least, active);
-                        if (slopes) for (int r = 0; r < RATES; ++r) if ((active >> r) & 1) {
-                            const size_t at = single ? (size_t)r * E : 0;
-                            down(*this, w, w.wait + r * held, r, b * W, w.slope + at * 2, joint ? w.joint + at * S * S : nullptr);
-                            if (single) used |= 1 << r;
-                            else add(r, w, s_sum, &j_sum);
-                        }
-                    }
-#ifdef _OPENMP
-                    #pragma omp ordered
-#endif
-                    {
-                        for (int r = 0; r < RATES; ++r) if ((used >> r) & 1) add(r, w, *slopes, joint, (size_t)r * E);
-                        for (size_t k = 0; k < s_sum.size(); ++k) (*slopes)[k] += s_sum[k];
-                        for (size_t k = 0; k < j_sum.size(); ++k) (*joint)[k] += j_sum[k];
+        {
+            Arena& w = arena[worker()];
+            w.bind_whole(layout, windows + (size_t)worker() * layout.size);
+            // A block that is waited for has always been taken before: they are handed out in order.
+            if (by_block) {
+                float l[RATES * W]; int32_t e[RATES * W];
+                for (int b; (b = next.fetch_add(1, std::memory_order_relaxed)) < nb; ) {
+                    for (int r = 0; r < RATES; ++r) up(*this, w.in, w.wait + r * held, r, b * W, l + r * W, e + r * W);
+                    int on = 0;
+                    part[b] = combine(*this, b * W, l, e, least, on);
+                    if (slopes) for (int r = 0; r < RATES; ++r) {
+                        const bool needed = (on >> r) & 1;
+                        if (needed) down(*this, w, w.wait + r * held, r, b * W, w.slope, joint ? w.joint : nullptr);
+                        retire(b, r, needed ? &w : nullptr);
                     }
                 }
-            }
-        } else {
-            float* const wait = windows + team;
-            vector<float> like((size_t)nb * RATES * W);
-            vector<int32_t> shift((size_t)nb * RATES * W);
-            vector<int> active(nb, 0);
-#ifdef _OPENMP
-            #pragma omp parallel
-#endif
-            {
-                Arena& w = arena[worker()];
-                w.bind_whole(layout, windows + (size_t)worker() * layout.size);
+            } else {
 #ifdef _OPENMP
                 #pragma omp for schedule(dynamic, 1)
 #endif
-                for (int u = 0; u < nb * RATES; ++u) up(*this, w.in, wait + (size_t)u * held, u % RATES, u / RATES * W, like.data() + (size_t)u * W, shift.data() + (size_t)u * W);
+                for (int u = 0; u < nb * RATES; ++u)
+                    up(*this, w.in, wait + (size_t)u * held, u % RATES, u / RATES * W, like.data() + (size_t)u * W, shift.data() + (size_t)u * W);
 #ifdef _OPENMP
                 #pragma omp for schedule(static)
 #endif
-                for (int b = 0; b < nb; ++b) part[b] = combine(*this, b * W, like.data() + (size_t)b * RATES * W, shift.data() + (size_t)b * RATES * W, least, active[b]);
-                if (slopes) {
-#ifdef _OPENMP
-                    #pragma omp for schedule(dynamic, 1) ordered
-#endif
-                    for (int u = 0; u < nb * RATES; ++u) {
-                        if ((active[u / RATES] >> (u % RATES)) & 1) {
-                            down(*this, w, wait + (size_t)u * held, u % RATES, u / RATES * W, w.slope, w.joint);
-#ifdef _OPENMP
-                            #pragma omp ordered
-#endif
-                            add(u % RATES, w, *slopes, joint);
-                        }
-                    }
+                for (int b = 0; b < nb; ++b)
+                    part[b] = combine(*this, b * W, like.data() + (size_t)b * RATES * W, shift.data() + (size_t)b * RATES * W, least, active[b]);
+                for (int u; (u = next.fetch_add(1, std::memory_order_relaxed)) < nb * RATES; ) {
+                    const int b = u / RATES, r = u % RATES;
+                    const bool needed = (active[b] >> r) & 1;
+                    if (needed) down(*this, w, wait + (size_t)u * held, r, b * W, w.slope, joint ? w.joint : nullptr);
+                    retire(b, r, needed ? &w : nullptr);
                 }
             }
         }
@@ -2097,8 +2233,8 @@ template<int S> struct TreeEngine {
         // partial score that could fit in the last-level cache.
         const size_t wave = (size_t)parallel * RATES;
         const int span = columns ? (int)std::min<size_t>(nb, std::min(wave, free / columns)) : nb;
-        if (parallel >= std::min(np, nw) && live <= reusable() && span > parallel) {
-            float* const windows = scratch.begin<float>(live + span * columns + W);
+        if (parallel >= std::min(np, nw) && live <= reusable() && span >= 1) {
+            float* const windows = scratch.begin<float>(live + (size_t)span * columns + W);
             mixtures = windows + parallel * msg_floats;
             float* const scores = windows + live;
             // Move entries, swaps and complete groups of a given moved
@@ -2124,7 +2260,7 @@ template<int S> struct TreeEngine {
 #ifdef _OPENMP
                     #pragma omp for schedule(dynamic, 1)
 #endif
-                    for (int k = 0; k < to; ++k) block(left + k, w, scores + k * columns);
+                    for (int k = 0; k < to; ++k) block(left + k, w, scores + (size_t)k * columns);
                     if (first != end)
                         fold_rows(result.data() + first, scores + first, columns, end - first, to);
 #ifdef _OPENMP
@@ -2133,30 +2269,6 @@ template<int S> struct TreeEngine {
                 }
             }
             for (int i = 0; i < np; ++i) if (load[i].sums) add(i, result.data() + sum_at[i]);
-            return;
-        }
-        if (nw == 1 || (parallel >= std::min(np, nw) && parallel * msg_floats + pool <= reusable())) {
-            float* const windows = scratch.begin<float>(parallel * msg_floats + pool + W);
-            mixtures = windows + parallel * msg_floats;
-#ifdef _OPENMP
-            #pragma omp parallel num_threads(parallel)
-#endif
-            {
-                Arena& w = arena[worker()];
-                w.bind_visit(msg_floats, ref_floats, windows + worker() * msg_floats);
-                w.site.size(most + W);
-                w.sum.size(sum_at[np] + 1);
-#ifdef _OPENMP
-                #pragma omp for schedule(dynamic, 1) ordered
-#endif
-                for (int b = 0; b < nb; ++b) {
-                    block(b, w, w.sum.get());
-#ifdef _OPENMP
-                    #pragma omp ordered
-#endif
-                    if (sum_at[np]) for (int i = 0; i < np; ++i) add(i, w.sum.get() + sum_at[i]);
-                }
-            }
             return;
         }
         // A message belongs to one (block, rate). Process successive blocks

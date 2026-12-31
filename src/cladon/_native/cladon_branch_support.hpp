@@ -415,7 +415,7 @@ template<int D> struct Ascent {
 // table can occupy what would otherwise be a full tree of draw masks on
 // every worker. Draws still stream in cache panels, and each row still runs
 // through every pattern in order. Sizes affect memory and traversal only.
-template<int S> inline size_t site_tile(const TreeEngine<S>& engine, size_t released) {
+template<class Engine> inline size_t site_tile(const Engine& engine, size_t released) {
 #ifdef CLADON_CUDA
     (void)engine; (void)released;
     return Resampling::GROUP; // keep the existing device slab
@@ -424,7 +424,7 @@ template<int S> inline size_t site_tile(const TreeEngine<S>& engine, size_t rele
     // For a cut carrying m <= M floats per rate, a shared wave uses
     // max(RATES, min(workers, floor(cache / m))) such messages. Private
     // messages fit the cache or run on one worker. Bound every cut at once.
-    const size_t M = engine.input.size() * TreeEngine<S>::MSG;
+    const size_t M = engine.input.size() * Engine::MSG;
     const size_t live = std::max(RATES * M, std::min(workers() * M, engine.reusable()));
     const size_t old = released / sizeof(float);
     return std::max(Resampling::GROUP + masks / sizeof(float), old - std::min(old, live));
@@ -433,16 +433,17 @@ template<int S> inline size_t site_tile(const TreeEngine<S>& engine, size_t rele
 
 // One panel of the support integral. Every subtree sees the same site
 // multiplicities, so ties and losses on overlapping paths stay coupled.
-template<int S> void support_panel(TreeEngine<S>& engine, const Tree& t, double ll,
-                                   const vector<array<int, 2>>& places, const vector<int>& inner,
-                                   Resampling& resampled, vector<size_t>& left, vector<size_t>& right, size_t released = 0) {
+template<class Engine> void support_panel(Engine& engine, const Tree& t, double ll,
+                                        const vector<array<int, 2>>& places, const vector<int>& inner,
+                                        Resampling& resampled, vector<size_t>& left, vector<size_t>& right, size_t released = 0) {
     using Votes = std::bitset<DRAWS>;
-    using Pass = typename TreeEngine<S>::Pass;
+    using Pass = typename Engine::Pass;
     constexpr size_t GROUP = Resampling::GROUP, WIDTH = Resampling::WIDTH;          // values held at a time; affects memory only
     const double tol = std::max(1e-4, resolution(ll));     // log likelihoods closer than this are equal
     const Graph& g = engine.g;
-    const size_t P = engine.data.p;
-    const double min_t = min_branch_len(engine.data.m);
+    const size_t P = (size_t)engine.total_p();
+    const double min_t = min_branch_len(engine.total_m());
+    const auto& all_w = engine.total_weights();
     auto len = [&](int d) { return std::max(min_t, t.edges[d / 2].length); };
     vector<Votes> lost(g.E);
     engine.release_scratch();
@@ -471,7 +472,7 @@ template<int S> void support_panel(TreeEngine<S>& engine, const Tree& t, double 
 #else
         if (resident) return full;
         const size_t rows = GROUP / WIDTH;
-        const size_t available = arms ? engine.reusable() / (arms * TreeEngine<S>::M * RATES) : rows;
+        const size_t available = arms ? engine.reusable() / (arms * Engine::M * RATES) : rows;
         return std::max(full, std::min(rows, available));
 #endif
     };
@@ -487,16 +488,12 @@ template<int S> void support_panel(TreeEngine<S>& engine, const Tree& t, double 
         x.size(size * stride);
         engine.slopes_at_zero(edges, x.get(), stride, [&](int first, int width) {
             for (size_t k = 0; k < size; ++k) for (int c = 0; c < width; ++c)
-                slope[k] += (double)engine.data.weight[first + c] * (double)x.get()[k * width + c];
+                slope[k] += (double)all_w[first + c] * (double)x.get()[k * width + c];
             if ((size_t)stride < P) resampled.append(x.get(), (int)size, sum, first, width);
         });
         for (size_t start = 0; start < size; start += GROUP / WIDTH) {
             const int rows = (int)std::min(size - start, GROUP / WIDTH);
-#ifdef CLADON_CUDA
-            engine.gpu.run_resample_sum(resampled, x.get() + start * P, rows, DRAWS, sum);
-#else
-            if ((size_t)stride == P) resampled.sum(x.get() + start * P, rows, sum);
-#endif
+            engine.resample_sum(resampled, x.get() + start * P, rows, DRAWS, sum, (size_t)stride == P);
             for (size_t k = start; k < start + rows; ++k) {
                 bare[edges[k]] = !(slope[k] > 0.0);
                 for (int b = 0; b < DRAWS; ++b) lost[edges[k]][b] = !(sum.get()[(k - start) * WIDTH + b] > 0.0f);
@@ -549,11 +546,7 @@ template<int S> void support_panel(TreeEngine<S>& engine, const Tree& t, double 
         });
         for (size_t start = 0; start < size; start += GROUP / WIDTH) {
             const int rows = (int)std::min(size - start, GROUP / WIDTH);
-#ifdef CLADON_CUDA
-            engine.gpu.run_resample_sum(resampled, x.get() + start * P, rows, DRAWS, sum);
-#else
-            if ((size_t)stride == P) resampled.sum(x.get() + start * P, rows, sum);
-#endif
+            engine.resample_sum(resampled, x.get() + start * P, rows, DRAWS, sum, (size_t)stride == P);
             for (int i = 0; i < rows; ++i) {
                 const int e = engine.swap[from + start + i].e;
                 const float* row = sum.get() + (size_t)i * WIDTH;
@@ -625,11 +618,7 @@ template<int S> void support_panel(TreeEngine<S>& engine, const Tree& t, double 
                     if (to == from || engine.move[to].d != engine.move[to - 1].d) first.push_back(to);
                 const int subtrees = (int)first.size();
                 first.push_back(to);
-#ifdef CLADON_CUDA
-                engine.gpu.run_resample_sum(resampled, x.get() + (size_t)(from - i) * P, to - from, DRAWS, sum);
-#else
-                if ((size_t)stride == P) resampled.sum(x.get() + (size_t)(from - i) * P, to - from, sum);
-#endif
+                engine.resample_sum(resampled, x.get() + (size_t)(from - i) * P, to - from, DRAWS, sum, (size_t)stride == P);
                 // A row of votes belongs to just one placement, not to an entire
                 // tree. Accumulate the rows once, after the independent maxima.
                 vector<Votes> away(to - from);
@@ -668,21 +657,19 @@ template<int S> void support_panel(TreeEngine<S>& engine, const Tree& t, double 
 // the integration error at full resolution; refine the common rule until
 // the RMS over internal edges reaches the precision used to screen rivals.
 // This is a numerical convergence diagnostic, not a confidence interval.
-template<int S> void branch_supports(TreeEngine<S>& engine, Tree& t, double ll, const vector<array<int, 2>>& places, size_t released = 0) {
+template<class Engine> void branch_supports(Engine& engine, Tree& t, double ll, const vector<array<int, 2>>& places, size_t released = 0) {
     const Graph& g = engine.g;
     vector<int> inner;
     for (int e = 0; e < g.E; ++e) if (g.src[2 * e] >= g.n && g.src[2 * e + 1] >= g.n) inner.push_back(e);
     for (auto& e : t.edges) e.support = 1.0;
     if (inner.empty()) return;
-    Resampling resampled(engine.data.weight);
+    Resampling resampled(engine.total_weights());
     for (size_t panels = 1;; panels *= 2) {
         require(panels <= std::numeric_limits<size_t>::max() / (2 * DRAWS), "branch support integration panels overflow");
         vector<size_t> left(g.E), right(g.E);
         for (size_t k = 0; k < panels; ++k) {
             resampled.panel(k, panels);
-#ifdef CLADON_CUDA
-            engine.gpu.cached_resamp_ptr = nullptr;
-#endif
+            engine.reset_resamp_cache();
             support_panel(engine, t, ll, places, inner, resampled, left, right, released);
         }
         double discrepancy = 0.0;

@@ -274,40 +274,176 @@ inline int column_classes(int n, int m, const uint8_t* raw, int* index, int* cou
     return p;
 }
 
+struct DnaBase5Lut {
+    uint8_t c[128][3]{};
+    constexpr DnaBase5Lut() {
+        for (int b = 0; b < 125; ++b) {
+            c[b][0] = (uint8_t)(b % 5);
+            c[b][1] = (uint8_t)((b / 5) % 5);
+            c[b][2] = (uint8_t)(b / 25);
+        }
+        for (int b = 125; b < 128; ++b) {
+            c[b][0] = c[b][1] = c[b][2] = 4;
+        }
+    }
+};
+inline constexpr DnaBase5Lut DNA_BASE5_LUT{};
+
 template<int S> struct Data {
     static constexpr uint32_t full = (1u << S) - 1u;
     int n = 0, m = 0, p = 0;
     // Reweighting a pattern changes m, not the pitch of the borrowed rows.
+    // pack_mode (for S==4): 0 = unpacked 1B/site, 1 = 4-bit IUPAC nibble (2 sites/B), 2 = base-5 (3 sites/B, 5^3=125)
     const int stride;
+    const size_t row_bytes;
+    const int pack_mode;
     vector<int> weight;
-    // Views into the canonical alignment. As with the tree search, the
-    // caller keeps these states alive for this entire inference.
+    vector<uint8_t> owned_rows;
     const uint8_t* const rows;
     vector<int> rep;
+    bool has_iupac = false;
+
+    static constexpr inline uint8_t to_dna_nibble(uint8_t x, bool allow_iupac = true) {
+        if (x < 4) return (uint8_t)(1u << x);
+        if (allow_iupac && x >= 16 && x < 32 && (x & 15u) != 0u) return (uint8_t)(x & 15u);
+        return 15u;
+    }
+    static constexpr inline uint8_t nibble_to_code(uint8_t nib) {
+        constexpr uint8_t lut[16] = {4, 0, 1, 19, 2, 21, 22, 23, 3, 25, 26, 27, 28, 29, 30, 4};
+        return lut[nib & 15u];
+    }
+
     uint8_t code(int u, int c) const {
-        return std::min<uint8_t>(S, rows[(size_t)u * stride + rep[c]]);
+        const int col = rep.empty() ? c : rep[c];
+        if constexpr (S == 4) {
+            if (pack_mode == 2) {
+                const uint8_t b = rows[(size_t)u * row_bytes + (size_t)(col / 3)] & 127u;
+                return DNA_BASE5_LUT.c[b][col % 3];
+            }
+            if (pack_mode == 1) {
+                const uint8_t b = rows[(size_t)u * row_bytes + (size_t)(col >> 1)];
+                const uint8_t nib = (col & 1) ? (b >> 4) : (b & 15u);
+                return nibble_to_code(nib);
+            }
+            const uint8_t x = rows[(size_t)u * stride + col];
+            if (has_iupac && x >= 16 && x < 32) return x;
+            return std::min<uint8_t>(S, x);
+        } else {
+            return std::min<uint8_t>(S, rows[(size_t)u * stride + col]);
+        }
+    }
+
+    void decode_row_codes(int u, uint8_t* dst) const {
+        if constexpr (S == 4) {
+            if (rep.empty() && pack_mode == 2) {
+                const uint8_t* src = rows + (size_t)u * row_bytes;
+                const int trip = p / 3;
+                for (int j = 0; j < trip; ++j) {
+                    const uint8_t* t = DNA_BASE5_LUT.c[src[j] & 127u];
+                    dst[3 * j + 0] = t[0];
+                    dst[3 * j + 1] = t[1];
+                    dst[3 * j + 2] = t[2];
+                }
+                for (int c = 3 * trip; c < p; ++c) dst[c] = code(u, c);
+                return;
+            }
+            if (rep.empty() && pack_mode == 1) {
+                const uint8_t* src = rows + (size_t)u * row_bytes;
+                const int pairs = p / 2;
+                for (int j = 0; j < pairs; ++j) {
+                    const uint8_t b = src[j];
+                    dst[2 * j + 0] = nibble_to_code(b & 15u);
+                    dst[2 * j + 1] = nibble_to_code(b >> 4);
+                }
+                if (p & 1) dst[p - 1] = code(u, p - 1);
+                return;
+            }
+        }
+        for (int c = 0; c < p; ++c) dst[c] = code(u, c);
     }
 
     static inline uint32_t mask(uint8_t x) {
         if constexpr (S == 4) {
-            // CLADON DNA codes: 0=A, 1=C, 2=G, 3=T, >=4 = missing/ambiguous
-            return (x < 4) ? (1u << x) : full;
+            // CLADON DNA codes: 0=A, 1=C, 2=G, 3=T, 16..31 = 4-bit IUPAC mask (x & 15), 4/5 = missing/N
+            if (x < 4) return 1u << x;
+            if (x >= 16 && x < 32) return (uint32_t)(x & 15u);
+            return full;
         } else {
             return (x < 20) ? (1u << x) : full;
         }
     }
-    inline uint32_t get(int u, int c) const { return mask(code(u, c)); }
+    inline uint32_t get(int u, int c) const {
+        if constexpr (S == 4) {
+            if (pack_mode == 1) {
+                const int col = rep.empty() ? c : rep[c];
+                const uint8_t b = rows[(size_t)u * row_bytes + (size_t)(col >> 1)];
+                const uint8_t nib = (col & 1) ? (b >> 4) : (b & 15u);
+                return nib ? (uint32_t)nib : full;
+            }
+        }
+        return mask(code(u, c));
+    }
 
-    // Build directly from CLADON's already-canonicalized row-major uint8 matrix [N * M]
-    Data(int n0, int m0, const uint8_t* raw) : n(n0), m(m0), p(0), stride(m0), rows(raw) {
+    static vector<uint8_t> pack_cols(int n0, int m0, const uint8_t* raw, const vector<int>& cols) {
+        const int sub_m = (int)cols.size();
+        vector<uint8_t> buf((size_t)n0 * (size_t)sub_m);
+        for (int u = 0; u < n0; ++u) {
+            const uint8_t* s = raw + (size_t)u * (size_t)m0;
+            uint8_t* d = buf.data() + (size_t)u * (size_t)sub_m;
+            for (int j = 0; j < sub_m; ++j) d[j] = s[cols[j]];
+        }
+        return buf;
+    }
+    Data(int n0, int m0, const uint8_t* raw, const vector<int>& cols)
+        : n(n0), m((int)cols.size()), p(0), stride((int)cols.size()), row_bytes((size_t)cols.size()),
+          pack_mode(0), owned_rows(pack_cols(n0, m0, raw, cols)), rows(owned_rows.data()) {
+        init_raw_patterns(true);
+    }
+    Data(int n0, vector<uint8_t>&& buf, int m0)
+        : n(n0), m(m0), p(0), stride(m0), row_bytes((size_t)m0), pack_mode(0),
+          owned_rows(std::move(buf)), rows(owned_rows.data()) {
+        init_raw_patterns(true);
+    }
+    Data(int n0, int m0, const uint8_t* raw, bool iupac_enable = true)
+        : n(n0), m(m0), p(0), stride(m0), row_bytes((size_t)m0), pack_mode(0), rows(raw) {
+        init_raw_patterns(iupac_enable);
+    }
+    void init_raw_patterns(bool iupac_enable) {
         require(n >= 3 && m > 0, "a tree needs at least three taxa and one site");
+        if constexpr (S == 4) {
+            if (iupac_enable) {
+                const size_t total = (size_t)n * (size_t)m;
+                for (size_t i = 0; i < total; ++i) {
+                    if (rows[i] >= 16 && rows[i] < 32) { has_iupac = true; break; }
+                }
+            }
+        }
         rep.resize(m);
         weight.resize(m);
-        p = column_classes<S>(n, m, rows, rep.data(), weight.data());
+        if constexpr (S == 4) {
+            p = has_iupac
+                ? column_classes<31>(n, m, rows, rep.data(), weight.data())
+                : column_classes<4>(n, m, rows, rep.data(), weight.data());
+        } else {
+            p = column_classes<S>(n, m, rows, rep.data(), weight.data());
+        }
         rep.resize(p);
         weight.resize(p);
         rep.shrink_to_fit();
         weight.shrink_to_fit();
+    }
+
+    // Build from pre-grouped canonical pattern table [N * P]; pack_mode_in: 0=1B, 1=4-bit nibble, 2=base-5 (3 sites/B)
+    Data(int n0, int m0, int p0, const uint8_t* pat_rows, const int* pat_weights, int pack_mode_in, bool iupac_flag)
+        : n(n0), m(m0), p(p0), stride(p0),
+          row_bytes((S == 4 && pack_mode_in == 2) ? (size_t)((p0 + 2) / 3)
+                  : (S == 4 && pack_mode_in == 1) ? (size_t)((p0 + 1) / 2)
+                  : (size_t)p0),
+          pack_mode(S == 4 ? pack_mode_in : 0),
+          weight(pat_weights, pat_weights + p0),
+          rows(pat_rows),
+          has_iupac(S == 4 && iupac_flag) {
+        require(n >= 3 && m > 0 && p > 0, "a tree needs at least three taxa and one site");
     }
 };
 
@@ -320,6 +456,7 @@ template<int S> struct Model {
     cladon::CTMCEigen eig;
     Rates rate{};
     double alpha = 1.0;
+    double gap = 0.0;                     // rate of the gap channel relative to substitutions; 0: there is none
 
     void rebuild() {
         double scale = 0.0;
@@ -358,6 +495,30 @@ template<int S> struct Model {
             }
         }
         rebuild();
+    }
+
+    // Exact 2-state F81 binary indel channel embedded in S=4 (states 0=present, 1=gap; pi[2]=pi[3]=0; rate={mu,mu,mu,mu}).
+    void init_binary_indel(double p0, double p1, double mu_indel) {
+        static_assert(S == 4, "init_binary_indel requires S == 4");
+        const double mu_f81 = 1.0 / (2.0 * p0 * p1);
+        pi = {p0, p1, 0.0, 0.0};
+        R.fill(0.0);
+        Q.fill(0.0);
+        Q[0 * 4 + 0] = -p1 * mu_f81; Q[0 * 4 + 1] =  p1 * mu_f81;
+        Q[1 * 4 + 0] =  p0 * mu_f81; Q[1 * 4 + 1] = -p0 * mu_f81;
+        eig.S = 4;
+        eig.pi    = {p0, p1, 0.0, 0.0};
+        eig.evals = {0.0, -mu_f81, 0.0, 0.0};
+        eig.U     = {1.0,  p1, 0.0, 0.0,
+                     1.0, -p0, 0.0, 0.0,
+                     0.0, 0.0, 1.0, 0.0,
+                     0.0, 0.0, 0.0, 1.0};
+        eig.Uinv  = {p0,   p1, 0.0, 0.0,
+                     1.0, -1.0, 0.0, 0.0,
+                     0.0, 0.0, 1.0, 0.0,
+                     0.0, 0.0, 0.0, 1.0};
+        alpha = 1.0;
+        rate = {mu_indel, mu_indel, mu_indel, mu_indel};
     }
 
     Mat<S> frechet(const double* c, double t) const {
@@ -399,7 +560,9 @@ template<int S> struct Model {
 template<int S> struct Stats {
     // store dwell[i] = w directly (ZERO division by T = t*rate that can underflow to 0/0!)
     struct ER { array<double, S> dwell{}; double num = 0.0, haz = 0.0; };
+    struct IndBranch { double num = 0.0, haz = 0.0; };
     Array<array<ER, RATES>> branch;
+    Array<IndBranch> ind_branch;
     Mat<S> num{};
     double ll = 0.0;
 
@@ -500,7 +663,7 @@ template<int S> double log_likelihood(const Data<S>& data, const Tree& t, const 
                         for (int k = 0; k < S * W; ++k) x[k] = own[top][k] * own[top + 1][k];
                     }
                     Partial& y = own[top++];
-                    if (d == 0) { y = x; continue; }
+                    if (d == 0 || t.edges[d / 2].length == 0.0) { y = x; continue; }      // nothing changes without length
                     const double* A = P[(size_t)i * RATES + r].data();
                     y.fill(0.0);
                     for (int a = 0; a < S; ++a)
@@ -578,11 +741,13 @@ inline double min_branch_len(int m) { return std::min(1e-7, 0.01 / (double)std::
 template<int S> struct Coordinates {
     int E, npar;
     bool exchange;                        // exchangeabilities are fitted too (nucleotides)
+    int gap = -1;                         // place of the gap rate, where that is free
     Vec scale;
     double min_t;                         // length-scaled branch floor: min(1e-7, 0.01 / sites)
 
     Coordinates(const Stats<S>& z, const Tree& t, const Model<S>& m, bool all, double min_t_)
         : E((int)t.edges.size()), npar(E + 1 + (S == 4 && all ? 6 : 0)), exchange(S == 4 && all), scale(npar, 1.0), min_t(min_t_) {
+        if (m.gap > 0.0) { gap = npar++; scale.push_back(0.0); }
         const double h = std::cbrt(EPS);
         auto u = gamma_categories(m.alpha * std::exp(h));
         auto v = gamma_categories(m.alpha * std::exp(-h));
@@ -594,8 +759,11 @@ template<int S> struct Coordinates {
                 const double d = (std::log(u[r]) - std::log(v[r])) / (2.0 * h);
                 scale[E] += a.haz * d * d;
             }
+            if ((int)z.ind_branch.size() == E) scale[e] += z.ind_branch[e].haz / len;
+            if (gap >= 0) scale[gap] += z.ind_branch[e].haz;
         }
         scale[E] = std::sqrt(std::max(1.0, scale[E]));
+        if (gap >= 0) scale[gap] = std::sqrt(std::max(1.0, scale[gap]));
         if (exchange) {
             int k = E + 1;
             for (int i = 0; i < S; ++i)
@@ -613,6 +781,7 @@ template<int S> struct Coordinates {
             for (int i = 0; i < S; ++i)
                 for (int j = 0; j < i; ++j) { x[k] = std::log(std::max(1e-12, m.R[i * S + j])) * scale[k]; ++k; }
         }
+        if (gap >= 0) x[gap] = std::log(m.gap) * scale[gap];
         return x;
     }
 
@@ -635,6 +804,11 @@ template<int S> struct Coordinates {
                     ++k;
                 }
             }
+        }
+        if (gap >= 0) {
+            const double z = x[gap] / scale[gap];
+            if (!std::isfinite(z) || std::abs(z) > 25.0) return false;
+            m.gap = std::exp(z);
         }
         m.rebuild();
         return true;
@@ -661,10 +835,14 @@ template<int S> struct Coordinates {
                 }
             }
             gt += d;
+            double d_tot = d;
+            if ((int)z.ind_branch.size() == E) d_tot += z.ind_branch[e].num - z.ind_branch[e].haz;
+            if (gap >= 0) g[gap] += z.ind_branch[e].num - z.ind_branch[e].haz;
             double T = std::max(min_t, t.edges[e].length) * scale[e];
-            g[e] = d * std::sqrt(1.0 + T) / T;
+            g[e] = d_tot * std::sqrt(1.0 + T) / T;
         }
         g[E] /= scale[E];
+        if (gap >= 0) g[gap] /= scale[gap];
         if (exchange) {
             int k = E + 1;
             for (int i = 0; i < S; ++i) {
@@ -686,6 +864,7 @@ template<int S> struct Coordinates {
         for (int e = 0; e < E; ++e) {
             double num = 0.0, haz = 0.0;
             for (int r = 0; r < RATES; ++r) { num += z.branch[e][r].num; haz += z.branch[e][r].haz; }
+            if ((int)z.ind_branch.size() == E) { num += z.ind_branch[e].num; haz += z.ind_branch[e].haz; }
             if (!(haz > 0.0)) continue;
             const double length = std::clamp(std::max(min_t, t.edges[e].length) * num / haz, min_t, 10.0);
             const double step = 2.0 * (std::sqrt(1.0 + scale[e] * length) - 1.0) - x[e];
@@ -814,6 +993,8 @@ template<int D> struct Info {
 } // namespace pathml
 } // namespace cladon
 
-#if defined(__GNUC__) && !defined(__clang__)
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT DEFAULT
+#elif defined(__GNUC__)
 #pragma GCC pop_options
 #endif

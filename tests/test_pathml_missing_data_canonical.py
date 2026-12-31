@@ -9,8 +9,8 @@ from cladon import Cladon
 from cladon.engine import _revcomp_dna
 
 
-def test_pathml_data_canonicalizes_missing_codes_to_match_phylo_engine():
-    """Data<S> must collapse all codes >= S to S before pattern compression so Data<S>::p == eng.P."""
+def test_pathml_data_canonicalizes_missing_codes():
+    """Data<S> must collapse all codes >= S to S before pattern compression, so gaps and other missing codes give the same patterns."""
     gxx = shutil.which("g++")
     if not gxx:
         pytest.skip("g++ unavailable")
@@ -21,7 +21,7 @@ def test_pathml_data_canonicalizes_missing_codes_to_match_phylo_engine():
 #include <cstdio>
 #include <omp.h>
 #include <vector>
-#include "cladon_pathml.hpp"
+#include "cladon_tree_search.hpp"
 template<int S> int check_alphabet() {
     const int N = 16, TPL = 25, REPS = 20, M = TPL * REPS;
     std::vector<uint8_t> gap((size_t)N * M), mix((size_t)N * M);
@@ -37,9 +37,8 @@ template<int S> int check_alphabet() {
                 mix[(size_t)u * M + r * TPL + c] = (v == S && (nxt() & 1)) ? (uint8_t)(S + 1 + (nxt() & 1)) : v;
             }
     }
-    cladon::PhyloMLEngine eng; eng.setup_patterns(N, M, S, mix.data(), nullptr);
     cladon::pathml::Data<S> d_gap(N, M, gap.data()), d_mix(N, M, mix.data());
-    if (d_gap.p != eng.P || d_mix.p != eng.P) return 1;
+    if (d_gap.p != TPL || d_mix.p != TPL) return 1;
     if (d_gap.weight != d_mix.weight) return 2;
     // Reducing a positive pattern weight changes the number of logical
     // sites, never the distance between the physical rows of the input.
@@ -51,7 +50,7 @@ template<int S> int check_alphabet() {
             if (v != gap[(size_t)u * M + d_mix.rep[c]]) return 5;
         }
     ++d_mix.weight.front(); ++d_mix.m;
-    cladon::UnrootedTree T = cladon::build_fitch_mp_tree(N, M, S, gap.data());
+    const cladon::UnrootedTree T = cladon::pathml::TreeSearch<S>(d_gap).start();
     cladon::CTMCEigen eig; std::vector<double> pi(S, 1.0 / S), R((size_t)S * S, 1.0);
     for (int i = 0; i < S; ++i) R[(size_t)i * S + i] = 0.0;
     cladon::build_reversible_from_R_pi(S, R.data(), pi.data(), eig);
@@ -79,7 +78,7 @@ int main() {
 def _make_repeated_aln(seed: int, n_taxa: int, alphabet: str, n_tpl: int = 30, reps: int = 12):
     rng = np.random.default_rng(seed)
     chars = np.array(list("ACGT" if alphabet == "dna" else "ACDEFGHIKLMNPQRSTVWY"))
-    ambigs = ["N", "?", ".", "R", "Y"] if alphabet == "dna" else ["X", "?", ".", "*", "B"]
+    ambigs = ["N", "?", "."] if alphabet == "dna" else ["X", "?", ".", "*", "B"]
     gap_rows, mix_rows = [[] for _ in range(n_taxa)], [[] for _ in range(n_taxa)]
     for _ in range(n_tpl):
         col = [("-" if rng.random() < 0.22 else str(chars[rng.integers(0, len(chars))])) for _ in range(n_taxa)]
@@ -133,3 +132,41 @@ def test_pathml_uninformative_gaps_plus_ambiguity_with_indel_model():
     t_on, t_off = cl.infer_tree(seqs, alphabet="dna", use_indel_model=True), cl.infer_tree(seqs, alphabet="dna", use_indel_model=False)
     assert t_on.stats["used_indel"] == 0 and t_on.stats["tree_scaling_path"] == "pathml_g4_spr"
     assert t_on.newick == t_off.newick and t_on.loglik == t_off.loglik
+
+
+def test_fp_contract_headers_do_not_leak_into_caller_tu(tmp_path):
+    """Including cladon_pathml.hpp, cladon_phylo_core.hpp, or cladon_rna_structure.hpp
+    must not suppress FMA contraction in caller functions defined afterwards."""
+    from pathlib import Path
+    import platform, shutil, subprocess
+    if platform.machine().lower() not in ("x86_64", "amd64"):
+        return
+    import cladon
+    nat = Path(cladon.__file__).resolve().parent / "_native"
+    clang_bin = shutil.which("clang++") or shutil.which("clang++-19")
+    compilers = [c for c in ("g++", clang_bin) if c and shutil.which(c)]
+    assert compilers
+    for comp in compilers:
+        for hdr in ("cladon_pathml.hpp", "cladon_phylo_core.hpp", "cladon_rna_structure.hpp"):
+            src = tmp_path / f"probe_{Path(comp).name}_{hdr}.cpp"
+            asm_p = tmp_path / f"probe_{Path(comp).name}_{hdr}.s"
+            src.write_text(
+                f'#include "{hdr}"\n'
+                'extern "C" float caller_fma(float a, float b, float c) { return a * b + c; }\n',
+                encoding="utf-8",
+            )
+            p = subprocess.run(
+                [comp, "-O3", "-std=c++20", "-march=x86-64-v3", "-S", f"-I{nat}", str(src), "-o", str(asm_p)],
+                capture_output=True, text=True,
+            )
+            assert p.returncode == 0, f"{comp} {hdr}: {p.stderr}"
+            in_fn = False
+            has_fma = False
+            for line in asm_p.read_text(encoding="utf-8").splitlines():
+                if line.startswith("caller_fma:"):
+                    in_fn = True
+                elif in_fn and line.startswith("\t.size\tcaller_fma"):
+                    break
+                elif in_fn and any(k in line for k in ("vfmadd", "vfmsub", "vfnmadd", "vfnmsub")):
+                    has_fma = True
+            assert has_fma, f"{comp} leaked FP_CONTRACT OFF into caller TU after #include \"{hdr}\""

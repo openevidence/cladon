@@ -15,9 +15,14 @@
 //
 // One proportion decides when something is not worth doing yet: a step that would change the value it refines by less than a tenth.
 // =================================================================================================
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include "cladon_branch_support.hpp"
 #include "cladon_parsimony.hpp"
 #include "cladon_tree_fusion.hpp"
+#include <memory>
 
 namespace cladon {
 namespace pathml {
@@ -99,17 +104,184 @@ vector<int> compatible(const Graph& g, const Tree& t, const vector<Move>& moves)
 // What a round looks at: rearrangements next to a change; remembered ones that may have become worthwhile; all there are.
 enum class Scope { CHANGES, DUE, ALL };
 
-template<int S> struct TreeSearch {
+
+// Exact four-gamete topological constraint checker (-g) for unified PathML NNI + SPR + protected polytomy collapse.
+struct ConstraintSet {
+    int n_constr = 0;
+    int n_words = 0;
+    int n_taxa = 0;
+    vector<uint64_t> mask; // [n_constr * n_words]
+    vector<uint64_t> side; // [n_constr * n_words]
+
+    bool active() const { return n_constr > 0 && n_words > 0; }
+
+    void init(int N, int nc, int nw, const uint64_t* m_ptr, const uint64_t* s_ptr) {
+        n_taxa = N; n_constr = nc; n_words = nw;
+        if (nc > 0 && nw > 0 && m_ptr && s_ptr) {
+            mask.assign(m_ptr, m_ptr + (size_t)nc * nw);
+            side.assign(s_ptr, s_ptr + (size_t)nc * nw);
+        } else {
+            n_constr = 0; n_words = 0;
+            mask.clear(); side.clear();
+        }
+    }
+
+    // Compute exact leaf bitsets for every directed edge z of Graph g (size 2*g.E * n_words).
+    void compute_clades(const Graph& g, vector<uint64_t>& clade) const {
+        clade.assign((size_t)(2 * g.E) * n_words, 0ULL);
+        for (int z : g.order) {
+            uint64_t* dst = clade.data() + (size_t)z * n_words;
+            const int u = g.src[z];
+            if (u < g.n) {
+                dst[u >> 6] |= (1ULL << (u & 63));
+            } else {
+                const auto ch = g.child[z];
+                const uint64_t* c0 = clade.data() + (size_t)ch[0] * n_words;
+                const uint64_t* c1 = clade.data() + (size_t)ch[1] * n_words;
+                for (int w = 0; w < n_words; ++w) dst[w] = c0[w] | c1[w];
+            }
+        }
+    }
+
+    bool split_compatible(const uint64_t* sp) const {
+        for (int k = 0; k < n_constr; ++k) {
+            const uint64_t* mk = mask.data() + (size_t)k * n_words;
+            const uint64_t* sd = side.data() + (size_t)k * n_words;
+            bool a1 = false, a2 = false, b1 = false, b2 = false;
+            for (int w = 0; w < n_words; ++w) {
+                const uint64_t m = mk[w];
+                const uint64_t c1 = sd[w] & m;
+                const uint64_t c2 = (~sd[w]) & m;
+                const uint64_t s1 = sp[w] & m;
+                const uint64_t s2 = (~sp[w]) & m;
+                if (s1 & c1) a1 = true;
+                if (s1 & c2) a2 = true;
+                if (s2 & c1) b1 = true;
+                if (s2 & c2) b2 = true;
+            }
+            if (a1 && a2 && b1 && b2) return false;
+        }
+        return true;
+    }
+
+    bool edge_displays_constraint(const uint64_t* sp) const {
+        for (int k = 0; k < n_constr; ++k) {
+            const uint64_t* mk = mask.data() + (size_t)k * n_words;
+            const uint64_t* sd = side.data() + (size_t)k * n_words;
+            bool eq_s = true, eq_c = true;
+            for (int w = 0; w < n_words; ++w) {
+                const uint64_t m = mk[w];
+                const uint64_t s = sp[w] & m;
+                if (s != (sd[w] & m)) eq_s = false;
+                if (s != ((~sd[w]) & m)) eq_c = false;
+            }
+            if (eq_s || eq_c) return true;
+        }
+        return false;
+    }
+
+    // Verify full tree satisfies compatibility AND displays every single constraint split!
+    bool tree_satisfies(const Tree& t) const {
+        if (!active()) return true;
+        Graph g(t);
+        vector<uint64_t> clade;
+        compute_clades(g, clade);
+        vector<uint8_t> displayed((size_t)n_constr, 0);
+        for (int e = 0; e < g.E; ++e) {
+            const uint64_t* sp = clade.data() + (size_t)(2 * e) * n_words;
+            if (!split_compatible(sp)) return false;
+            for (int k = 0; k < n_constr; ++k) {
+                if (displayed[k]) continue;
+                const uint64_t* mk = mask.data() + (size_t)k * n_words;
+                const uint64_t* sd = side.data() + (size_t)k * n_words;
+                bool eq_s = true, eq_c = true;
+                for (int w = 0; w < n_words; ++w) {
+                    const uint64_t m = mk[w];
+                    const uint64_t s = sp[w] & m;
+                    if (s != (sd[w] & m)) eq_s = false;
+                    if (s != ((~sd[w]) & m)) eq_c = false;
+                }
+                if (eq_s || eq_c) displayed[k] = 1;
+            }
+        }
+        for (int k = 0; k < n_constr; ++k) if (!displayed[k]) return false;
+        return true;
+    }
+
+    // Exact path-edge check for single SPR move (prune directed subtree d, regraft onto directed edge z).
+    bool allows_spr(const Graph& g, const vector<uint64_t>& clade, int d, int z) const {
+        if (!active()) return true;
+        // Find unique path in g from vertex u0 = g.src[d^1] to directed edge z (excluding edge d/2)
+        const int u0 = g.src[d ^ 1];
+        const int target_e = z / 2;
+        const int skip_e = d / 2;
+        vector<int> par_v(g.V_cnt, -1), par_de(g.V_cnt, -1);
+        vector<int> q; q.reserve(64);
+        q.push_back(u0); par_v[u0] = u0;
+        int hit_v = -1;
+        for (size_t qi = 0; qi < q.size() && hit_v < 0; ++qi) {
+            const int u = q[qi];
+            for (int k = 0; k < 3; ++k) {
+                const int de = g.leaving[u][k];
+                if (de < 0) continue;
+                const int e = de / 2;
+                if (e == skip_e) continue;
+                const int v = g.src[de ^ 1];
+                if (par_v[v] != -1) continue;
+                par_v[v] = u; par_de[v] = de;
+                if (e == target_e) { hit_v = v; break; }
+                q.push_back(v);
+            }
+        }
+        if (hit_v < 0) return false;
+        const uint64_t* S_sub = clade.data() + (size_t)d * n_words;
+        vector<uint64_t> nsp((size_t)n_words);
+        // Walk path edges from hit_v back to u0 (skip target_e itself since regraft splits target_e into two edges)
+        int cur = par_v[hit_v];
+        while (cur != u0 && cur >= 0) {
+            const int de = par_de[cur]; // directed from par -> cur (away from u0/d toward target)
+            const uint64_t* old_toward_d = clade.data() + (size_t)(de ^ 1) * n_words;
+            for (int w = 0; w < n_words; ++w) nsp[w] = old_toward_d[w] ^ S_sub[w];
+            if (!split_compatible(nsp.data())) return false;
+            if (edge_displays_constraint(old_toward_d) && !edge_displays_constraint(nsp.data())) return false;
+            cur = par_v[cur];
+        }
+        // Also check the two new splits created on target_e around the regraft point!
+        const uint64_t* z_side0 = clade.data() + (size_t)z * n_words;
+        const uint64_t* z_side1 = clade.data() + (size_t)(z ^ 1) * n_words;
+        // One side of target_e contains u0 (so loses S_sub), the other gains S_sub!
+        bool z0_has_S = false;
+        for (int w = 0; w < n_words; ++w) if (z_side0[w] & S_sub[w]) { z0_has_S = true; break; }
+        const uint64_t* away = z0_has_S ? z_side1 : z_side0;
+        for (int w = 0; w < n_words; ++w) nsp[w] = away[w] | S_sub[w];
+        return split_compatible(nsp.data());
+    }
+
+    vector<uint8_t> protected_edges(const Tree& t) const {
+        vector<uint8_t> prot(t.edges.size(), 0);
+        if (!active()) return prot;
+        Graph g(t);
+        vector<uint64_t> clade;
+        compute_clades(g, clade);
+        for (int e = 0; e < g.E; ++e) {
+            if (edge_displays_constraint(clade.data() + (size_t)(2 * e) * n_words)) prot[e] = 1;
+        }
+        return prot;
+    }
+};
+
+template<int S, class Engine = TreeEngine<S>> struct TreeSearch {
     using Kernels = ParsimonyKernels<S>;
     using Word = typename Fitch<S>::Word;
-    using Pass = typename TreeEngine<S>::Pass;
+    using Pass = typename Engine::Pass;
     const Data<S>& data;
-    TreeEngine<S> engine;
+    Engine engine;
     // The parsimony scan produces candidate indices, never borrowed
     // message rows. Fitting can reuse that storage after the scan.
     Fitch<S> fitch;
     vector<uint8_t> warm;          // vertices next to a change or a waiting move
     int interchanges = 0, regrafts = 0;
+    const ConstraintSet* constraints = nullptr;
 
     template<int D> struct Fit {
         array<float, D> best{};                        // the best lengths yet
@@ -129,7 +301,8 @@ template<int S> struct TreeSearch {
         vector<array<Fit<5>, 2>> swaps;                // the interchanges around every edge
     } known;
 
-    explicit TreeSearch(const Data<S>& d) : data(d), engine(d), fitch(d, &engine.scratch, engine.survey_bytes()), warm(2 * d.n - 2, 1) {
+    template<class... Args>
+    explicit TreeSearch(const Data<S>& d, Args&&... args) : data(d), engine(d, std::forward<Args>(args)...), fitch(d, &engine.scratch, engine.survey_bytes()), warm(2 * d.n - 2, 1) {
         const int E = 2 * d.n - 3;
         known.first.assign(2 * E + 1, 0);
         known.gap.resize(2 * E);
@@ -157,7 +330,7 @@ template<int S> struct TreeSearch {
     void end_survey() {
         if (!engine.tips.empty()) return;
         const size_t released = fitch.release();
-        engine.tips.resize((size_t)engine.blocks() * data.n * TreeEngine<S>::W, S);
+        engine.allocate_tips();
         // Only the excess is available to the next likelihood site table.
         fitch.retired = released - std::min(released, engine.tips.capacity());
         engine.place_sites();
@@ -172,7 +345,7 @@ template<int S> struct TreeSearch {
     // Stepwise addition: the most complete sequences first, each on the branch where it costs fewest extra changes. The state sets
     // of both directions of every branch are kept current; an update stops where a set no longer changes.
     Tree grow() {
-        if constexpr (S > 4) if (fitch.compact()) fitch.pack_tips();
+        if (fitch.compact()) fitch.pack_tips();
         const int n = data.n, E = 2 * n - 3, width = fitch.width;
         const size_t bytes = (size_t)width * sizeof(Word);
         const bool lazy = fitch.compact();
@@ -196,18 +369,20 @@ template<int S> struct TreeSearch {
         };
         auto leaf = [&](int u) { return lazy ? nullptr : fitch.leaves.get() + (size_t)u * width; };
         auto tip = [&](int u) -> const Word* {
-            if constexpr (S > 4) if (lazy) return fitch.template leaf<false>(u, query.get());
+            if (lazy) return fitch.template leaf<false>(u, query.get());
             return leaf(u);
         };
-        vector<int> observed(n, 0), order(n), src(2 * E);
+        vector<int64_t> observed(n, 0);
+        vector<int> order(n), src(2 * E);
+        const uint8_t* const lsh = fitch.lshift_ptr();
         for (int u = 0; u < n; ++u) {
             const auto* w = tip(u);
-            for (int k = 0; k < width; ++k) observed[u] += Fitch<S>::Sets::observed(w[k]);
+            for (int k = 0; k < width; ++k) observed[u] += Fitch<S>::Sets::observed(w[k], lsh ? lsh + 8 * (size_t)k : nullptr);
         }
         std::iota(order.begin(), order.end(), 0);
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return observed[a] > observed[b]; });
         vector<array<int, 3>> leaving(2 * n - 2, {-1, -1, -1});
-        typename Kernels::Growth index(n, width, direction, engine.reusable() * sizeof(float));
+        typename Kernels::Growth index(n, width, direction, engine.reusable() * sizeof(float), fitch.lshift_ptr());
         if (lazy) index.defer(src.data(), leaving.data(), fitch);
         auto materialize = [&](int d) {
             const int u = src[d];
@@ -545,9 +720,10 @@ template<int S> struct TreeSearch {
         vector<Place> pool;
         const double resolution = 0.5 / std::sqrt((double)DRAWS);
         double cut = 0.0;
+        bool full = false;                          // as many places as can be used are as good as home already
 
         static double amplitude(double z) { return z <= 0.0 ? 1.0 : std::exp(-0.25 * z * z); }
-        void clear(double z) { pool.clear(); cut = z; }
+        void clear(double z) { pool.clear(); cut = z; full = false; }
         void offer(double z, int edge) {
             if (z > cut) return;
             pool.emplace_back(z, edge);
@@ -561,6 +737,7 @@ template<int S> struct TreeSearch {
                 const double a = amplitude(pool.front().first);
                 if (4.0 * a * (pool.size() + 1) * resolution <= (1.0 + a) * (1.0 + a)) break;
                 cut = std::max(0.0, pool.front().first);
+                full = cut == 0.0;
                 std::pop_heap(pool.begin(), pool.end());
                 pool.pop_back();
             }
@@ -601,6 +778,9 @@ template<int S> struct TreeSearch {
                 frontier.clear(std::min(f.most, z_cut));
                 auto skip = [&](int, auto&& bound) {
                     const auto b = bound();
+                    // Nothing saved anywhere in there: at best as good as home, like the places at hand. Where sequences hardly differ,
+                    // that is nearly every part of the tree.
+                    if (frontier.full && std::all_of(b.saved, b.saved + RATES, [](int x) { return x == 0; })) return true;
                     return f.hopeless(b) || f.ceiling(b, frontier.cut, data.m).score < 0.0;
                 };
                 Kernels::scan(fitch, d, mem, skip, [&](const typename Kernels::Hit& h) {
@@ -782,12 +962,21 @@ template<int S> struct TreeSearch {
         return fit_parameters<S>([&](const Tree& a, const Model<S>& b, Stats<S>& z) { return engine.eval(a, b, z, exchange); }, t, m, stop, exchange, min_branch_len(data.m));
     }
 
+    // The moves that keep every split of the constraint tree.
+    vector<Rearrangement> allowed(const Graph& g, vector<Rearrangement> moves) const {
+        if (!constraints || !constraints->active() || moves.empty()) return moves;
+        vector<uint64_t> clade;
+        constraints->compute_clades(g, clade);
+        std::erase_if(moves, [&](const Rearrangement& q) { return !constraints->allows_spr(g, clade, q.d, q.z); });
+        return moves;
+    }
+
     // Applies all compatible moves and refits; halves the set while the likelihood does not rise. Returns false when nothing was kept.
     bool round(Tree& t, Model<S>& m, Scope scope) {
         engine.set(t, m);
         const double ll = engine.posterior();
-        const auto ready = profile(t, m, ll, scope);
         const Graph g = engine.g;
+        const auto ready = allowed(g, profile(t, m, ll, scope));
         heat(g, ready);
         auto apply = [&](const Rearrangement& q, Tree& u) { q.apply(g, t, u, min_branch_len(data.m)); };
         const auto take = compatible(g, t, ready);
@@ -797,6 +986,7 @@ template<int S> struct TreeSearch {
             double hope = 0.0;
             for (int i = 0; i < n; ++i) { apply(ready[take[i]], u); hope += ready[take[i]].gain; }
             u.rebuild_adj();
+            if (constraints && !constraints->tree_satisfies(u)) continue;
             const double value = fit(u, w, std::max(single_resolution(ll), TENTH * hope));
             if (value <= ll + single_resolution(ll)) continue;
             for (int i = 0; i < n; ++i) ++(ready[take[i]].fifth >= 0 ? interchanges : regrafts);
@@ -899,11 +1089,15 @@ template<int S> struct TreeSearch {
             if (!(sum > before)) return;
             before = sum;
             t = u;
+            better = allowed(g, std::move(better));
             if (better.empty()) return;
             sort_by_gain(better);
             auto apply = [&](const Rearrangement& q, Tree& v) { q.apply(g, t, v, min_branch_len(data.m)); };
-            for (int i : compatible(g, t, better)) { apply(better[i], u); mark(g, better[i]); }
-            u.rebuild_adj();
+            Tree u_next = u;
+            for (int i : compatible(g, t, better)) { apply(better[i], u_next); mark(g, better[i]); }
+            u_next.rebuild_adj();
+            if (constraints && !constraints->tree_satisfies(u_next)) return;
+            u = std::move(u_next);
         }
     }
 
@@ -962,6 +1156,7 @@ template<int S> struct TreeSearch {
             double hope = 0.0;
             for (int i = 0; i < n; ++i) { parts.replace(better[i], other, u); hope += gain[better[i]]; }
             u.rebuild_adj();
+            if (constraints && !constraints->tree_satisfies(u)) continue;
             if (fit(u, w, std::max(tol, TENTH * hope)) <= ll + tol) continue;
             warm.assign(2 * data.n - 2, 0);
             for (int i = 0; i < n; ++i) for (int v : parts.part[better[i]].vertex[0]) warm[v] = 1;
@@ -981,7 +1176,9 @@ template<int S> struct TreeSearch {
     // mean and variance of the site deltas. This ranks proposals only:
     // acceptance and fusion are still fits on the observed alignment.
     vector<Rearrangement> opportunities(double tol) {
-        const int P = data.p, swaps = (int)engine.swap.size(), K = swaps + (int)engine.move.size();
+        const int P = engine.total_p(), swaps = (int)engine.swap.size(), K = swaps + (int)engine.move.size();
+        const auto& all_w = engine.total_weights();
+        const int total_M = engine.total_m();
         const size_t room = site_tile(engine, fitch.release());
         size_t limit = std::max<size_t>(1, room / std::max(1, P));
 #ifndef CLADON_CUDA
@@ -1006,7 +1203,7 @@ template<int S> struct TreeSearch {
                 for (int k = 0; k < size; ++k) {
                     auto& [mean, second] = moments[k];
                     for (int c = 0; c < width; ++c) {
-                        const double v = x.get()[(size_t)k * width + c], w = data.weight[first + c];
+                        const double v = x.get()[(size_t)k * width + c], w = all_w[first + c];
                         mean += v * w; second += v * v * w;
                     }
                 }
@@ -1016,7 +1213,7 @@ template<int S> struct TreeSearch {
 #endif
             for (int k = 0; k < size; ++k) {
                 const auto [mean, second] = moments[k];
-                const double sigma = std::sqrt(std::max(0.0, second - mean * mean / data.m));
+                const double sigma = std::sqrt(std::max(0.0, second - mean * mean / total_M));
                 // For z = mean/sigma <= -1 the normal excess over zero is
                 // below sigma/|z| (Mills' bound), never enough to pay the
                 // loss. This also avoids dividing two vanishing tails.
@@ -1044,7 +1241,7 @@ template<int S> struct TreeSearch {
         const double tol = single_resolution(engine.posterior());
         const Graph g = engine.g;
         enlist([](const auto&) { return true; });
-        auto winner = opportunities(tol);
+        auto winner = allowed(g, opportunities(tol));
         auto apply = [&](const Rearrangement& q, Tree& u) { q.apply(g, base, u, min_branch_len(data.m)); };
         double total = 0.0;
         while (!winner.empty()) {
@@ -1058,6 +1255,7 @@ template<int S> struct TreeSearch {
             if (taken.empty()) break;
             std::erase_if(winner, [](const auto& q) { return q.gain == 0.0; });
             u.rebuild_adj();
+            if (constraints && !constraints->tree_satisfies(u)) continue;
             heat(g, taken);
             Model<S> w = m;
             fit(u, w, -TENTH);
@@ -1080,16 +1278,82 @@ template<int S> struct TreeSearch {
 
 struct InferredTree {
     Tree tree;                 // with branch supports
-    double ll = 0.0, alpha = 1.0;
-    int model = 0, interchanges = 0, regrafts = 0;
+    double ll = 0.0, alpha = 1.0, mu_indel = 0.0;
+    int model = 0, interchanges = 0, regrafts = 0, used_c20 = 0, used_indel = 0;
 };
 
+// Identical sequences. A tree is searched over distinct sequences only: a copy joined at length zero multiplies no likelihood by anything but
+// one, so it can change neither the best tree nor the value of any. What copies do add is an edge, the stem that sets them apart from the
+// rest, and it needs a support like any other. One copy each (row n + k repeats row of[k]) makes that edge an inner one.
+inline Tree with_copies(const Tree& t, const vector<int>& of, double length) {
+    const int n = t.N, more = (int)of.size();
+    Tree out;
+    out.N = n + more;
+    auto moved = [&](int v) { return v < n ? v : v + more; };
+    for (const auto& e : t.edges) out.edges.push_back({moved(e.u), moved(e.v), e.length, 1.0});
+    for (int k = 0; k < more; ++k) {
+        const int joint = 2 * n - 2 + more + k;
+        auto& stem = out.edges[t.adj_edge[3 * (size_t)of[k]]];
+        (stem.u == of[k] ? stem.u : stem.v) = joint;
+        out.edges.push_back({joint, of[k], length, 1.0});
+        out.edges.push_back({joint, n + k, length, 1.0});
+    }
+    out.rebuild_adj();
+    return out;
+}
+
+// Gives back the memory of rows that nothing reads any more.
+template<int S> void discard_rows(const Data<S>& data) {
+#if defined(__linux__) && !defined(CLADON_CUDA) && !defined(__SANITIZE_ADDRESS__)
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define CLADON_KEEP_ROWS 1
+#endif
+#endif
+#else
+#define CLADON_KEEP_ROWS 1
+#endif
+#ifndef CLADON_KEEP_ROWS
+    if (!data.rows) return;
+    const long pg = sysconf(_SC_PAGESIZE);
+    if (pg <= 0) return;
+    const uintptr_t p0 = ((uintptr_t)data.rows + (uintptr_t)pg - 1u) & ~((uintptr_t)pg - 1u);
+    const uintptr_t p1 = ((uintptr_t)data.rows + (size_t)data.n * data.row_bytes) & ~((uintptr_t)pg - 1u);
+    if (p1 > p0) (void)madvise(reinterpret_cast<void*>(p0), (size_t)(p1 - p0), MADV_DONTNEED);
+#else
+    (void)data;
+#endif
+#undef CLADON_KEEP_ROWS
+}
+
+// Branch supports of a finished tree.
+template<int S, class Search>
+void add_supports(Search& search, Tree& t, const Model<S>& m, double ll, bool disposable_rows = false) {
+    search.engine.set(t, m);
+    search.engine.posterior();
+    search.known = {};
+    const auto places = search.near_places(t, m);
+    const size_t space = search.fitch.release();
+    if (disposable_rows) discard_rows(search.data);
+    branch_supports(search.engine, t, ll, places, space);
+}
+// The same for the tree with a copy of every sequence that has any; `all` holds the rows of the copies too.
+template<int S, class Search>
+void add_supports_with_copies(Search& search, Tree& t, const Model<S>& m, double ll, const vector<int>& of, bool disposable_rows = false) {
+    const size_t before = t.edges.size();
+    t = with_copies(t, of, min_branch_len(search.data.m));
+    add_supports<S>(search, t, m, ll, disposable_rows);
+    for (size_t e = before; e < t.edges.size(); ++e) t.edges[e].length = 0.0;
+}
+
 // Maximum-likelihood tree of an alignment (N >= 3) under the best of the candidate models. free_parameters: what each candidate adds
-// to the first; pi, evals, U, Uinv: their stationary frequencies and eigendecompositions, one after the other.
+// to the first; pi, evals, U, Uinv: their stationary frequencies and eigendecompositions, one after the other. times: how often every row
+// occurs in the alignment (null: once), which counts for the base frequencies. all, of: the alignment with a copy of row of[k] as row n + k,
+// where sequences occur more than once.
 template<int S>
-InferredTree infer_ml_tree(int N, int M, const uint8_t* aln, int candidates, const int* free_parameters,
-                           const double* pi, const double* evals, const double* U, const double* Uinv) {
-    const Data<S> data(N, M, aln);
+InferredTree infer_ml_tree_on_data(const Data<S>& data, int M, int candidates, const int* free_parameters,
+                                   const double* pi, const double* evals, const double* U, const double* Uinv,
+                                   bool disposable_rows = false, const int* times = nullptr, const Data<S>* all = nullptr, const vector<int>& of = {}) {
     auto candidate = [&](int k, double alpha) {
         CTMCEigen e;
         e.S = S;
@@ -1108,37 +1372,61 @@ InferredTree infer_ml_tree(int N, int M, const uint8_t* aln, int candidates, con
         for (int u = 0; u < data.n; ++u)
             for (int p = 0; p < data.p; ++p) {
                 const uint32_t state = data.get(u, p);
-                if (state != Data<S>::full) model.pi[std::countr_zero(state)] += data.weight[p];
+                if (std::has_single_bit(state)) model.pi[std::countr_zero(state)] += (double)data.weight[p] * (times ? times[u] : 1);
             }
         const double sum = std::accumulate(model.pi.begin(), model.pi.end(), 0.0);
         for (double& x : model.pi) x /= sum;
         model.rebuild();
     }
-    TreeSearch<S> search(data);
-    out.tree = search.start();
-    search.fit(out.tree, model, -TENTH, true);
+    auto search = std::make_unique<TreeSearch<S>>(data);
+    out.tree = search->start();
+    search->fit(out.tree, model, -TENTH, true);
     if (candidates > 1) {      // Bayesian information criterion at the fitted branch lengths and rate shape
         double least = INFINITY;
         for (int k = 0; k < candidates; ++k) {
-            search.engine.set(out.tree, candidate(k, model.alpha));
-            const double value = search.engine.posterior();
+            search->engine.set(out.tree, candidate(k, model.alpha));
+            const double value = search->engine.posterior();
             const double bic = -2.0 * value + (free_parameters ? free_parameters[k] : 0) * std::log((double)std::max(2, M));
             if (bic < least) { least = bic; out.model = k; }
         }
         model = candidate(out.model, model.alpha);
     }
-    search.run(out.tree, model);
-    out.interchanges = search.interchanges;
-    out.regrafts = search.regrafts;
+    search->run(out.tree, model);
+    out.interchanges = search->interchanges;
+    out.regrafts = search->regrafts;
     out.ll = log_likelihood(data, out.tree, model);
     out.alpha = model.alpha;
-    search.engine.set(out.tree, model);
-    search.engine.posterior();
-    search.known = {};
-    const auto places = search.near_places(out.tree, model);
-    const size_t space = search.fitch.release();
-    branch_supports(search.engine, out.tree, out.ll, places, space);
+    if (of.empty()) {
+        add_supports<S>(*search, out.tree, model, out.ll, disposable_rows);
+    } else {
+        search.reset();
+        TreeSearch<S> with(*all);
+        add_supports_with_copies<S>(with, out.tree, model, out.ll, of, disposable_rows);
+    }
     return out;
+}
+
+// Rows N .. N + of.size() - 1 of the alignment repeat rows of[k].
+template<int S>
+InferredTree infer_ml_tree(int N, int M, const uint8_t* aln, int candidates, const int* free_parameters,
+                           const double* pi, const double* evals, const double* U, const double* Uinv,
+                           const int* times = nullptr, const vector<int>& of = {}) {
+    const Data<S> data(N, M, aln);
+    std::unique_ptr<const Data<S>> all;
+    if (!of.empty()) all = std::make_unique<const Data<S>>(N + (int)of.size(), M, aln);
+    return infer_ml_tree_on_data<S>(data, M, candidates, free_parameters, pi, evals, U, Uinv, false, times, all.get(), of);
+}
+
+template<int S>
+InferredTree infer_ml_tree_quotient(int N, int M, int P_pat, const uint8_t* pat_rows, const int* pat_weights,
+                                    int pack_mode, bool has_iupac,
+                                    int candidates, const int* free_parameters,
+                                    const double* pi, const double* evals, const double* U, const double* Uinv,
+                                    bool disposable_rows = false, const int* times = nullptr, const vector<int>& of = {}) {
+    const Data<S> data(N, M, P_pat, pat_rows, pat_weights, pack_mode, has_iupac);
+    std::unique_ptr<const Data<S>> all;
+    if (!of.empty()) all = std::make_unique<const Data<S>>(N + (int)of.size(), M, P_pat, pat_rows, pat_weights, pack_mode, has_iupac);
+    return infer_ml_tree_on_data<S>(data, M, candidates, free_parameters, pi, evals, U, Uinv, disposable_rows, times, all.get(), of);
 }
 
 } // namespace pathml

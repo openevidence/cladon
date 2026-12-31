@@ -7,6 +7,7 @@ on:
 
 jobs:
   build_sdist:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'v')   # not for releases of weights
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,6 +23,7 @@ jobs:
           path: dist/*.tar.gz
 
   build_wheels:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'v')   # not for releases of weights
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -35,10 +37,10 @@ jobs:
             omp_cmd: ""
           - os: macos-15
             archs: arm64
-            omp_cmd: "brew install libomp"
+            omp_cmd: "bash {project}/.github/build_libomp.sh"
           - os: macos-15-intel
             archs: x86_64
-            omp_cmd: "brew install libomp || true"
+            omp_cmd: "bash {project}/.github/build_libomp.sh"
     steps:
       - uses: actions/checkout@v4
       - uses: pypa/cibuildwheel@v2.23.3
@@ -50,17 +52,18 @@ jobs:
           CIBW_SKIP: "*-musllinux_* pp* *-manylinux_i686"
           CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
           CIBW_MANYLINUX_AARCH64_IMAGE: manylinux_2_28
-          MACOSX_DEPLOYMENT_TARGET: "15.0"
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+          LIBOMP_PREFIX: ${{ github.workspace }}/libomp
           CIBW_BEFORE_ALL_MACOS: ${{ matrix.omp_cmd }}
-          CIBW_TEST_COMMAND: >
-            python -c "import cladon; r = cladon.align([('a','MKTLLLTLVVVTIVCLDLGYTKAEKLFQSLDNGYTVQKLAAEDVKQVLN'),('b','MKTLLLTLVVVTIVCLDLGYTKAEKLFQSLDNGYTVQKLAAEDVKQVLN')], device='cpp_lite'); assert r.homologous is True; rna = cladon.align([('r1','AUGCGUAUGCUAUGCUAGCU'),('r2','AUGCGCAUGCUUUGCUAGCU')]); assert rna.alphabet == 'rna' and 'U' in rna.aligned_seqs[0] and 'T' not in rna.aligned_seqs[0]"
+          # Needs the release weights-esm35-v1, from which the encoder is downloaded.
+          CIBW_TEST_COMMAND: "python {project}/tests/wheel_check.py"
       - uses: actions/upload-artifact@v4
         with:
           name: dist-wheels-${{ matrix.os }}-${{ matrix.archs }}
           path: wheelhouse/*.whl
 
   publish:
-    if: github.event_name == 'release'
+    if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')
     needs: [build_sdist, build_wheels]
     runs-on: ubuntu-latest
     environment: pypi

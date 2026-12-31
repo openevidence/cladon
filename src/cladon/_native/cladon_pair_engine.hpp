@@ -5,10 +5,13 @@
 // and automatic 64-row-checkpointed exact log-space fallback whenever log dynamic range >= 450 nats.
 // =================================================================================================
 #if defined(__clang__)
-#pragma clang fp contract(off)
+#pragma STDC FP_CONTRACT OFF
+#pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wpsabi"
 #elif defined(__GNUC__)
+#pragma GCC push_options
 #pragma GCC optimize("fp-contract=off")
+#pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpsabi"
 #endif
 
@@ -1713,3 +1716,11 @@ static inline void add_w_log(float* dst, const float* G, size_t total_padded, fl
 
 } // namespace pairs
 } // namespace cladon
+
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#pragma STDC FP_CONTRACT DEFAULT
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#pragma GCC pop_options
+#endif

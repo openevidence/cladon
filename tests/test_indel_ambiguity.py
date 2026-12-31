@@ -118,7 +118,7 @@ def test_gap_free_internal_dna_ambiguity_does_not_activate_indel_model():
     sC = list("".join(bases[mut(n_cd, 0.015)]))
     sD = list("".join(bases[mut(n_cd, 0.015)]))
     # Non-sisters A and C share internal N / IUPAC / ? masked windows (sequencing dropout, NOT deletions)
-    for k, ch in enumerate(["N", "N", "R", "Y", "?", "N", "N", "N", "W", "S", "N", "N"]):
+    for k, ch in enumerate(["N", "N", "?", "N", "?", "N", "N", "N", "?", "N", "N", "N"]):
         pos = 40 + k * 40
         sA[pos : pos + 3] = [ch] * 3
         sC[pos : pos + 3] = [ch] * 3

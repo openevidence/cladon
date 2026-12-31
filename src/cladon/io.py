@@ -31,10 +31,33 @@ _AA_ALN_LUT[_AA_ALN_LUT == 20] = 21
 _AA_ALN_LUT[ord("-")] = 20
 _AA_ALN_LUT[ord(".")] = 20
 
+# Exact 4-bit IUPAC nucleotide bitmasks encoded as 16 + mask (A=1, C=2, G=4, T/U=8)
+_DNA_IUPAC_MASK = {
+    "M": 3,   # A|C
+    "R": 5,   # A|G
+    "S": 6,   # C|G
+    "V": 7,   # A|C|G
+    "W": 9,   # A|T
+    "Y": 10,  # C|T
+    "H": 11,  # A|C|T
+    "K": 12,  # G|T
+    "D": 13,  # A|G|T
+    "B": 14,  # C|G|T
+}
+_DNA_IUPAC_LUT = _DNA_LUT.copy()
+for _ch, _mk in _DNA_IUPAC_MASK.items():
+    _DNA_IUPAC_LUT[ord(_ch)] = 16 + _mk
+    _DNA_IUPAC_LUT[ord(_ch.lower())] = 16 + _mk
+
 _DNA_ALN_LUT = _DNA_LUT.copy()
 _DNA_ALN_LUT[_DNA_ALN_LUT == 4] = 5
 _DNA_ALN_LUT[ord("-")] = 4
 _DNA_ALN_LUT[ord(".")] = 4
+
+_DNA_IUPAC_ALN_LUT = _DNA_ALN_LUT.copy()
+for _ch, _mk in _DNA_IUPAC_MASK.items():
+    _DNA_IUPAC_ALN_LUT[ord(_ch)] = 16 + _mk
+    _DNA_IUPAC_ALN_LUT[ord(_ch.lower())] = 16 + _mk
 
 # Standard 3Di alphabet (matches Foldseek alphabetical ACDEFGHIKLMNPQRSTVWY order)
 _3DI_LUT = _AA_LUT
@@ -66,49 +89,144 @@ class _PrefixReader(io.RawIOBase):
         return n
 
 
-def parse_fasta(path: str | os.PathLike[str]) -> List[Tuple[str, str]]:
-    records: List[Tuple[str, str]] = []
-    cur_name = None
-    buf: List[str] = []
-    with contextlib.ExitStack() as stack:
-        fb = stack.enter_context(open(path, "rb"))
-        head = fb.peek(2)[:2]
-        stream: io.BufferedIOBase = fb
-        if len(head) < 2:
-            head = fb.read(2)
-            while len(head) < 2:
-                more = fb.read(2 - len(head))
-                if not more:
-                    break
-                head += more
-            stream = io.BufferedReader(_PrefixReader(head, fb))
+def _open_text_input(path: str | os.PathLike[str], stack: contextlib.ExitStack) -> io.TextIOBase:
+    """Open a local path, gzipped file/FIFO, or '-' stdin as UTF-8-SIG text (lazy gzip import)."""
+    import sys
+    if str(path) == "-":
+        raw_in = sys.stdin.buffer
+        head = raw_in.read(2)
+        while len(head) < 2:
+            more = raw_in.read(2 - len(head))
+            if not more:
+                break
+            head += more
+        stream: io.BufferedIOBase = io.BufferedReader(_PrefixReader(head, raw_in))
         if head == b"\x1f\x8b":
             import gzip
-
             bin_stream = stack.enter_context(gzip.GzipFile(fileobj=stream, mode="rb"))
         else:
             bin_stream = stream
-        f = stack.enter_context(io.TextIOWrapper(bin_stream, encoding="utf-8", errors="replace"))
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            if line.startswith(">"):
-                if cur_name is not None:
-                    records.append((cur_name, "".join(buf)))
-                parts = line[1:].strip().split()
-                cur_name = parts[0] if parts else ""
-                buf = []
-            else:
-                buf.append(line)
-        if cur_name is not None:
-            records.append((cur_name, "".join(buf)))
-    return records
+        # Detach TextIOWrapper before exit so sys.stdin.buffer is never closed!
+        wrapper = io.TextIOWrapper(bin_stream, encoding="utf-8-sig", errors="replace")
+        stack.callback(wrapper.detach)
+        return wrapper
+
+    fb = stack.enter_context(open(path, "rb"))
+    head = fb.peek(2)[:2]
+    stream = fb
+    if len(head) < 2:
+        head = fb.read(2)
+        while len(head) < 2:
+            more = fb.read(2 - len(head))
+            if not more:
+                break
+            head += more
+        stream = io.BufferedReader(_PrefixReader(head, fb))
+    if head == b"\x1f\x8b":
+        import gzip
+        bin_stream = stack.enter_context(gzip.GzipFile(fileobj=stream, mode="rb"))
+    else:
+        bin_stream = stream
+    return stack.enter_context(io.TextIOWrapper(bin_stream, encoding="utf-8-sig", errors="replace"))
+
+
+def _open_text_output(path: str | os.PathLike[str], stack: contextlib.ExitStack):
+    """Open a local path, real gzip (*.gz), or '-' stdout for UTF-8 text writing."""
+    import sys
+    s = str(path)
+    if s == "-":
+        return sys.stdout
+    if s.lower().endswith(".gz"):
+        import gzip
+        return stack.enter_context(gzip.open(path, "wt", encoding="utf-8"))
+    return stack.enter_context(open(path, "w", encoding="utf-8"))
+
+
+ALPHABETS = ("auto", "protein", "dna", "rna", "codon")
+
+
+def check_alphabet(alphabet: str, allowed: Sequence[str] = ALPHABETS) -> str:
+    if alphabet not in allowed:
+        raise ValueError(f"Unknown alphabet {alphabet!r}; choose from {', '.join(allowed)}.")
+    return alphabet
+
+
+def check_device(device: str) -> str:
+    """auto, cpu, cuda, cuda:<index> or cpp_lite."""
+    if device in ("auto", "cpu", "cuda", "cpp_lite") or (device.startswith("cuda:") and device[5:].isdigit()):
+        return device
+    raise ValueError(f"Unknown device {device!r}; choose auto, cpu, cuda, cuda:<index> or cpp_lite.")
+
+
+def write_json(path: str | os.PathLike[str], value: object) -> None:
+    """Standard JSON (numbers that are not finite become null) to a file, real gzip for *.gz, or stdout for '-'."""
+    import json
+
+    def clean(x: object) -> object:
+        if isinstance(x, dict):
+            return {str(k): clean(v) for k, v in x.items()}
+        if isinstance(x, (list, tuple)):
+            return [clean(v) for v in x]
+        if isinstance(x, np.generic):
+            x = x.item()
+        return None if isinstance(x, float) and not math.isfinite(x) else x
+
+    text = json.dumps(clean(value), indent=2, allow_nan=False)
+    with contextlib.ExitStack() as stack:
+        _open_text_output(path, stack).write(text + "\n")
+
+
+def write_text(path: str | os.PathLike[str], text: str) -> None:
+    with contextlib.ExitStack() as stack:
+        _open_text_output(path, stack).write(text)
+
+
+def _parse_fasta_lines(lines: Sequence[str]) -> Tuple[List[Tuple[str, str]], List[str]]:
+    """Unified FASTA line parser preserving exact full headers, leading-space headers, and UTF-8 BOM safety."""
+    records: List[Tuple[str, str]] = []
+    full_headers: List[str] = []
+    name: Optional[str] = None
+    full_hdr: Optional[str] = None
+    seq_parts: List[str] = []
+    for raw in lines:
+        line = raw.lstrip("\ufeff").strip()
+        if not line:
+            continue
+        if line.startswith(">"):
+            if name is not None:
+                records.append((name, "".join(seq_parts)))
+                full_headers.append(full_hdr if full_hdr is not None else name)
+            hdr = line[1:].strip()
+            full_hdr = hdr
+            name = hdr.split()[0] if hdr else ""
+            seq_parts = []
+        elif name is not None:
+            seq_parts.append("".join(line.split()))
+        elif not line.startswith(";"):
+            hint = " This looks like FASTQ; convert it to FASTA first." if line.startswith("@") else ""
+            raise ValueError(f"Not FASTA: text before the first '>' header: {line[:40]!r}.{hint}")
+    if name is not None:
+        records.append((name, "".join(seq_parts)))
+        full_headers.append(full_hdr if full_hdr is not None else name)
+    return records, full_headers
+
+
+def parse_fasta_with_headers(path: str | os.PathLike[str]) -> Tuple[List[Tuple[str, str]], List[str]]:
+    """Parse FASTA (plain, .gz, or '-' stdin) returning (records, full_headers_before_whitespace)."""
+    with contextlib.ExitStack() as stack:
+        f = _open_text_input(path, stack)
+        return _parse_fasta_lines(f.readlines())
+
+
+def parse_fasta(path: str | os.PathLike[str]) -> List[Tuple[str, str]]:
+    """Parse a FASTA file (plain, .gz, or '-' stdin) into a list of (name, sequence) tuples."""
+    return parse_fasta_with_headers(path)[0]
 
 
 def write_fasta(path: str | os.PathLike[str], records: Sequence[Tuple[str, str]], wrap: int = 80) -> None:
-    """Write FASTA records as plain UTF-8 text (including for *.gz output paths)."""
-    with open(path, "w", encoding="utf-8") as f:
+    """Write FASTA records as UTF-8 text, real gzip when path ends with .gz, or stdout for '-'."""
+    with contextlib.ExitStack() as stack:
+        f = _open_text_output(path, stack)
         for name, seq in records:
             f.write(f">{name}\n")
             if wrap > 0:
@@ -118,38 +236,524 @@ def write_fasta(path: str | os.PathLike[str], records: Sequence[Tuple[str, str]]
                 f.write(seq + "\n")
 
 
-def detect_alphabet(seqs: Sequence[str]) -> str:
-    """Detect whether sequences are 'dna', 'rna', or 'protein' from full-input character composition.
-    Scans all sequences and positions (exact row- and column-order invariance), excludes gap and
-    unknown symbols ('-', '.', '*', '?', whitespace, 'X') from the denominator, and classifies as
-    DNA/RNA iff canonical nucleotide bases (A/C/G/T/U/N) comprise >= 90% of remaining letters
-    (so X-masked DNA is detected as 'dna' while peptides lacking E/F/I/L/P/Q remain 'protein')."""
-    nuc = 0
-    u_cnt = 0
-    t_cnt = 0
-    tot = 0
-    for s in seqs:
-        u = s.upper()
-        n_a = u.count("A")
-        n_c = u.count("C")
-        n_g = u.count("G")
-        n_t = u.count("T")
-        n_u = u.count("U")
-        n_n = u.count("N")
-        nuc += n_a + n_c + n_g + n_t + n_u + n_n
-        u_cnt += n_u
-        t_cnt += n_t
-        skip = (
-            u.count("-") + u.count(".") + u.count("*") + u.count("?")
-            + u.count(" ") + u.count("\t") + u.count("\r") + u.count("\n")
-            + u.count("X")
+def _detect_alignment_format(path: str | os.PathLike[str], lines: Sequence[str]) -> str:
+    s = str(path).lower()
+    if s.endswith(".gz"):
+        s = s[:-3]
+    for ext, fmt in (
+        (".phy", "phylip"), (".phylip", "phylip"),
+        (".nex", "nexus"), (".nexus", "nexus"), (".nxs", "nexus"),
+        (".sto", "stockholm"), (".sth", "stockholm"), (".stockholm", "stockholm"),
+        (".aln", "clustal"), (".clustal", "clustal"), (".clustalw", "clustal"),
+        (".a3m", "a3m"),
+    ):
+        if s.endswith(ext):
+            return fmt
+    for raw in lines:
+        ln = raw.strip()
+        if not ln:
+            continue
+        if ln.startswith(">"):
+            return "fasta"
+        up = ln.upper()
+        if up.startswith("#NEXUS"):
+            return "nexus"
+        if ln.startswith("# STOCKHOLM"):
+            return "stockholm"
+        if up.startswith("CLUSTAL") or up.startswith("MUSCLE"):
+            return "clustal"
+        parts = ln.split()
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            return "phylip"
+        break
+    return "fasta"
+
+
+def _parse_phylip_lines(lines: Sequence[str]) -> List[Tuple[str, str]]:
+    import re
+    raw = [ln.rstrip("\r\n") for ln in lines]
+    h_idx = next((i for i, ln in enumerate(raw) if ln.strip()), None)
+    if h_idx is None:
+        return []
+    hdr = raw[h_idx].strip().split()
+    if len(hdr) < 2 or not (hdr[0].isdigit() and hdr[1].isdigit()):
+        raise ValueError("Invalid PHYLIP header (expected '<n_taxa> <n_sites>')")
+    n_taxa, n_sites = int(hdr[0]), int(hdr[1])
+    if n_taxa <= 0 or n_sites < 0:
+        raise ValueError(f"Invalid PHYLIP dimensions: {n_taxa} {n_sites}")
+
+    blocks: List[List[str]] = []
+    cur_blk: List[str] = []
+    for ln in raw[h_idx + 1:]:
+        if ln.strip():
+            cur_blk.append(ln)
+        elif cur_blk:
+            blocks.append(cur_blk)
+            cur_blk = []
+    if cur_blk:
+        blocks.append(cur_blk)
+
+    non_empty = [ln for blk in blocks for ln in blk]
+    if len(non_empty) < n_taxa:
+        raise ValueError(f"Truncated PHYLIP alignment (header declared {n_taxa} taxa, found {len(non_empty)} lines)")
+
+    _SEQ_ONLY_RE = re.compile(r"^[A-Za-z\-\.\*\?]+$")
+    _ACGT_RE = re.compile(r"^[ACGTUNacgtun\-\.]+$")
+
+    def _split_taxon_line(ln: str, strict10: bool = False) -> Tuple[str, str]:
+        if strict10:
+            if len(ln) > 10 and not ln[:10].isspace():
+                nm10 = ln[:10].strip()
+                sq10 = "".join(ln[10:].split())
+                if nm10 and sq10 and _SEQ_ONLY_RE.match(sq10):
+                    return nm10, sq10
+            return "", ""
+        stripped = ln.strip()
+        parts = stripped.split(None, 1)
+        if len(parts) == 2:
+            return parts[0], "".join(parts[1].split())
+        if len(ln) > 10 and not ln[:10].isspace():
+            nm10 = ln[:10].strip()
+            sq10 = "".join(ln[10:].split())
+            if nm10 and sq10 and _SEQ_ONLY_RE.match(sq10):
+                return nm10, sq10
+        return parts[0], ""
+
+    def _try_interleaved(all_lines: List[str], strict10: bool = False) -> Optional[List[Tuple[str, str]]]:
+        if len(all_lines) < n_taxa or (len(all_lines) % n_taxa) != 0:
+            return None
+        first = [_split_taxon_line(ln, strict10=strict10) for ln in all_lines[:n_taxa]]
+        if any((not nm) or (not sq) or (not _SEQ_ONLY_RE.match(sq)) for nm, sq in first):
+            return None
+        if len({len(sq) for _, sq in first}) != 1:
+            return None
+        names = [nm for nm, _ in first]
+        seqs: List[List[str]] = [[sq] for _, sq in first]
+        idx = n_taxa
+        while idx < len(all_lines):
+            if idx + n_taxa > len(all_lines):
+                return None
+            blk_lines = [all_lines[idx + t].strip() for t in range(n_taxa)]
+            idx += n_taxa
+            tok_rows = [ln.split() for ln in blk_lines]
+            all_repeat_names = all(
+                len(toks) > 1 and toks[0] == names[t] and _SEQ_ONLY_RE.match("".join(toks[1:]))
+                for t, toks in enumerate(tok_rows)
+            )
+            full_pieces = ["".join(toks) for toks in tok_rows]
+            full_ok = all(p and _SEQ_ONLY_RE.match(p) for p in full_pieces) and len({len(p) for p in full_pieces}) == 1
+            if all_repeat_names:
+                strip_pieces = ["".join(toks[1:]) for toks in tok_rows]
+                strip_ok = all(p and _SEQ_ONLY_RE.match(p) for p in strip_pieces) and len({len(p) for p in strip_pieces}) == 1
+                rem_sites = n_sites - sum(len(x) for x in seqs[0])
+                rem_blks = (len(all_lines) - idx) // n_taxa + 1
+                if strip_ok and (not full_ok or (len(strip_pieces[0]) * rem_blks == rem_sites and len(full_pieces[0]) * rem_blks != rem_sites)):
+                    pieces = strip_pieces
+                elif full_ok and (len(full_pieces[0]) * rem_blks == rem_sites):
+                    pieces = full_pieces
+                elif strip_ok and not all(_ACGT_RE.match(nm) for nm in names):
+                    pieces = strip_pieces
+                elif full_ok:
+                    pieces = full_pieces
+                else:
+                    return None
+            elif full_ok:
+                pieces = full_pieces
+            else:
+                return None
+            for t in range(n_taxa):
+                seqs[t].append(pieces[t])
+        out = [(nm, "".join(buf)) for nm, buf in zip(names, seqs)]
+        if all(len(sq) == n_sites for _, sq in out):
+            return out
+        return None
+
+    def _try_sequential(all_lines: List[str], strict10: bool = False) -> Optional[List[Tuple[str, str]]]:
+        out_names: List[str] = []
+        out_seqs: List[str] = []
+        cur_nm: Optional[str] = None
+        cur_buf: List[str] = []
+        cur_len = 0
+        for ln in all_lines:
+            if cur_nm is None:
+                nm, piece = _split_taxon_line(ln, strict10=strict10)
+                if not nm or (piece and not _SEQ_ONLY_RE.match(piece)):
+                    return None
+                cur_nm = nm
+                cur_buf = [piece]
+                cur_len = len(piece)
+            else:
+                piece = "".join(ln.strip().split())
+                if not piece or not _SEQ_ONLY_RE.match(piece):
+                    return None
+                cur_buf.append(piece)
+                cur_len += len(piece)
+            if cur_len == n_sites:
+                out_names.append(cur_nm)
+                out_seqs.append("".join(cur_buf))
+                cur_nm = None
+                cur_buf = []
+                cur_len = 0
+            elif cur_len > n_sites:
+                return None
+        if cur_nm is None and len(out_names) == n_taxa:
+            return list(zip(out_names, out_seqs))
+        return None
+
+    def _score_candidate(recs: List[Tuple[str, str]], pref_rank: int) -> Tuple[int, int, int, int, int]:
+        names = [nm for nm, _ in recs]
+        seqs = [sq for _, sq in recs]
+        n_uniq = len(set(names))
+        n_lower = sum(1 for sq in seqs for ch in sq if "a" <= ch <= "z")
+        alpha = detect_alphabet(seqs)
+        if alpha in ("dna", "rna"):
+            _iup = set("ACGTUNRYSWKMBDHV-.*?acgtunryswkmbdhv")
+            n_non_iup = sum(1 for sq in seqs for ch in sq if ch not in _iup)
+        else:
+            n_non_iup = 0
+        n_seq_names = sum(1 for nm in names if len(nm) >= 8 and _ACGT_RE.match(nm))
+        return (n_uniq, -n_lower, -n_non_iup, -n_seq_names, -pref_rank)
+
+    if len(blocks) >= 2 and len(blocks[0]) == n_taxa:
+        order_fns = (
+            (_try_interleaved, False),
+            (_try_interleaved, True),
+            (_try_sequential, False),
+            (_try_sequential, True),
         )
-        tot += len(u) - skip
-    if tot <= 0:
-        return "protein"
-    if nuc / tot >= 0.90:
-        return "rna" if u_cnt > t_cnt else "dna"
-    return "protein"
+        for fn, s10 in order_fns:
+            res_p = fn(non_empty, strict10=s10)
+            if res_p is not None:
+                return res_p
+    else:
+        order_fns = (
+            (_try_sequential, False),
+            (_try_sequential, True),
+            (_try_interleaved, False),
+            (_try_interleaved, True),
+        )
+        cands = []
+        for rank, (fn, s10) in enumerate(order_fns):
+            res_p = fn(non_empty, strict10=s10)
+            if res_p is not None:
+                cands.append((_score_candidate(res_p, rank), res_p))
+        if cands:
+            cands.sort(key=lambda x: x[0], reverse=True)
+            return cands[0][1]
+
+    raise ValueError(
+        f"Malformed or truncated PHYLIP alignment (declared {n_taxa} taxa x {n_sites} sites; "
+        f"could not parse as valid interleaved or sequential PHYLIP of length {n_sites})."
+    )
+
+
+def _parse_nexus_lines(lines: Sequence[str]) -> List[Tuple[str, str]]:
+    import re
+    in_matrix = False
+    order: List[str] = []
+    seqs: Dict[str, List[str]] = {}
+    comment_depth = 0
+    matchchar: Optional[str] = None
+    for raw in lines:
+        out_chars = []
+        for ch in raw:
+            if ch == "[":
+                comment_depth += 1
+            elif ch == "]":
+                if comment_depth > 0:
+                    comment_depth -= 1
+            elif comment_depth == 0:
+                out_chars.append(ch)
+        ln = "".join(out_chars).strip()
+        if not ln:
+            continue
+        up = ln.upper()
+        if not in_matrix:
+            m_mc = re.search(r"\bMATCHCHAR\s*=\s*(\S)", ln, flags=re.IGNORECASE)
+            if m_mc:
+                mc_tok = m_mc.group(1).strip("'\"")
+                if mc_tok and mc_tok != ";":
+                    matchchar = mc_tok[0]
+            if re.match(r"^MATRIX\b", up):
+                in_matrix = True
+                rest = ln[6:].strip()
+                if rest and rest != ";":
+                    ln = rest
+                else:
+                    continue
+            else:
+                continue
+        if ln == ";" or up.startswith("END;") or up.startswith("ENDBLOCK;"):
+            break
+        end_here = False
+        if ln.endswith(";"):
+            ln = ln[:-1].strip()
+            end_here = True
+        if ln:
+            if ln.startswith("'"):
+                m = re.match(r"^'((?:[^']|'')*)'\s+(.+)$", ln)
+                if m:
+                    nm = m.group(1).replace("''", "'")
+                    sq = "".join(m.group(2).split())
+                else:
+                    continue
+            else:
+                parts = ln.split(None, 1)
+                if len(parts) < 2:
+                    continue
+                nm, sq = parts[0], "".join(parts[1].split())
+            if nm not in seqs:
+                order.append(nm)
+                seqs[nm] = []
+            seqs[nm].append(sq)
+        if end_here:
+            break
+    out = [(nm, "".join(seqs[nm])) for nm in order]
+    if matchchar is not None and len(out) >= 2:
+        ref_seq = out[0][1]
+        expanded: List[Tuple[str, str]] = [out[0]]
+        for nm, sq in out[1:]:
+            if matchchar in sq and len(sq) == len(ref_seq):
+                sq = "".join(ref_seq[i] if ch == matchchar else ch for i, ch in enumerate(sq))
+            expanded.append((nm, sq))
+        return expanded
+    return out
+
+
+def _parse_stockholm_lines(lines: Sequence[str]) -> List[Tuple[str, str]]:
+    order: List[str] = []
+    seqs: Dict[str, List[str]] = {}
+    for raw in lines:
+        ln = raw.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        if ln == "//":
+            break
+        parts = ln.split(None, 1)
+        if len(parts) < 2:
+            continue
+        nm, sq = parts[0], parts[1].strip().replace(".", "-")
+        if nm not in seqs:
+            order.append(nm)
+            seqs[nm] = []
+        seqs[nm].append(sq)
+    return [(nm, "".join(seqs[nm])) for nm in order]
+
+
+def _parse_clustal_lines(lines: Sequence[str]) -> List[Tuple[str, str]]:
+    order: List[str] = []
+    seqs: Dict[str, List[str]] = {}
+    first = True
+    for raw in lines:
+        ln = raw.rstrip("\r\n")
+        st = ln.strip()
+        if not st:
+            continue
+        if first:
+            first = False
+            if st.upper().startswith(("CLUSTAL", "MUSCLE")):
+                continue
+        if ln[0].isspace():
+            continue
+        parts = st.split()
+        if len(parts) < 2:
+            continue
+        nm, sq = parts[0], parts[1]
+        if nm not in seqs:
+            order.append(nm)
+            seqs[nm] = []
+        seqs[nm].append(sq)
+    return [(nm, "".join(seqs[nm])) for nm in order]
+
+
+def _a3m_to_aligned(records: Sequence[Tuple[str, str]]) -> List[Tuple[str, str]]:
+    """Expand A3M lowercase insertion columns into equal-length uppercase aligned columns."""
+    if not records:
+        return []
+    # Split each sequence into match/deletion tokens ('A'-'Z', '-') and preceding lowercase inserts
+    parsed = []
+    n_match = None
+    for nm, sq in records:
+        ins_buckets: List[str] = []
+        match_chars: List[str] = []
+        cur_ins: List[str] = []
+        for ch in sq:
+            if ch.islower():
+                cur_ins.append(ch.upper())
+            elif ch == ".":
+                continue
+            else:
+                ins_buckets.append("".join(cur_ins))
+                cur_ins = []
+                match_chars.append(ch)
+        ins_buckets.append("".join(cur_ins))
+        if n_match is None:
+            n_match = len(match_chars)
+        elif len(match_chars) != n_match:
+            raise ValueError("A3M sequences have inconsistent match-column counts")
+        parsed.append((nm, match_chars, ins_buckets))
+    assert n_match is not None
+    max_ins = [max(len(p[2][k]) for p in parsed) for k in range(n_match + 1)]
+    out: List[Tuple[str, str]] = []
+    for nm, mchars, buckets in parsed:
+        pieces: List[str] = []
+        for k in range(n_match):
+            b = buckets[k]
+            pieces.append(b + "-" * (max_ins[k] - len(b)))
+            pieces.append(mchars[k])
+        b_end = buckets[n_match]
+        pieces.append(b_end + "-" * (max_ins[n_match] - len(b_end)))
+        out.append((nm, "".join(pieces)))
+    return out
+
+
+def read_alignment_with_headers(
+    path: str | os.PathLike[str], fmt: str = "auto"
+) -> Tuple[List[Tuple[str, str]], List[str], str]:
+    """Read FASTA, PHYLIP, NEXUS, Stockholm, Clustal, or A3M (plain, .gz, FIFO, or '-' stdin)."""
+    fmt_l = fmt.lower()
+    if fmt_l == "fasta":
+        recs, hdrs = parse_fasta_with_headers(path)
+        return recs, hdrs, "fasta"
+    with contextlib.ExitStack() as stack:
+        f = _open_text_input(path, stack)
+        lines = f.readlines()
+    det = _detect_alignment_format(path, lines) if fmt_l == "auto" else fmt_l
+    if det == "fasta":
+        recs, hdrs = _parse_fasta_lines(lines)
+        return recs, hdrs, "fasta"
+    if det == "a3m":
+        raw_recs, hdrs = _parse_fasta_lines(lines)
+        return _a3m_to_aligned(raw_recs), hdrs, "a3m"
+    if det == "phylip":
+        recs = _parse_phylip_lines(lines)
+        return recs, [r[0] for r in recs], "phylip"
+    if det == "nexus":
+        recs = _parse_nexus_lines(lines)
+        return recs, [r[0] for r in recs], "nexus"
+    if det == "stockholm":
+        recs = _parse_stockholm_lines(lines)
+        return recs, [r[0] for r in recs], "stockholm"
+    if det == "clustal":
+        recs = _parse_clustal_lines(lines)
+        return recs, [r[0] for r in recs], "clustal"
+    raise ValueError(f"Unsupported alignment format: {fmt!r}")
+
+
+def read_alignment(path: str | os.PathLike[str], fmt: str = "auto") -> List[Tuple[str, str]]:
+    recs, _, _ = read_alignment_with_headers(path, fmt=fmt)
+    return recs
+
+
+def _infer_output_format(path: str | os.PathLike[str], fmt: str) -> str:
+    if fmt != "auto":
+        return fmt.lower()
+    s = str(path).lower()
+    if s.endswith(".gz"):
+        s = s[:-3]
+    for ext, name in (
+        (".phy", "phylip"), (".phylip", "phylip"),
+        (".nex", "nexus"), (".nexus", "nexus"), (".nxs", "nexus"),
+        (".sto", "stockholm"), (".sth", "stockholm"), (".stockholm", "stockholm"),
+        (".aln", "clustal"), (".clustal", "clustal"),
+        (".a3m", "a3m"),
+    ):
+        if s.endswith(ext):
+            return name
+    return "fasta"
+
+
+def write_alignment(
+    path: str | os.PathLike[str],
+    records: Sequence[Tuple[str, str]],
+    fmt: str = "auto",
+    wrap: int = 80,
+    alphabet: str = "dna",
+    ss_cons: Optional[str] = None,
+) -> None:
+    """Write alignment in FASTA, PHYLIP, NEXUS, Stockholm, Clustal, or A3M (plain, .gz, or '-' stdout)."""
+    out_fmt = _infer_output_format(path, fmt)
+    if out_fmt == "fasta":
+        write_fasta(path, records, wrap=wrap)
+        return
+    with contextlib.ExitStack() as stack:
+        f = _open_text_output(path, stack)
+        n = len(records)
+        m = len(records[0][1]) if n else 0
+        if out_fmt == "phylip":
+            f.write(f" {n} {m}\n")
+            for nm, sq in records:
+                f.write(f"{nm}  {sq}\n")
+        elif out_fmt == "nexus":
+            dt = "PROTEIN" if alphabet == "protein" else ("RNA" if alphabet == "rna" else "DNA")
+            f.write("#NEXUS\nBEGIN DATA;\n")
+            f.write(f"  DIMENSIONS NTAX={n} NCHAR={m};\n")
+            f.write(f"  FORMAT DATATYPE={dt} GAP=- MISSING=?;\n")
+            f.write("  MATRIX\n")
+            for nm, sq in records:
+                qnm = "'" + nm.replace("'", "''") + "'" if any(c.isspace() or c in "(),;:'[]" for c in nm) else nm
+                f.write(f"    {qnm} {sq}\n")
+            f.write("  ;\nEND;\n")
+        elif out_fmt == "stockholm":
+            f.write("# STOCKHOLM 1.0\n")
+            w = max((len(nm) for nm, _ in records), default=1)
+            w = max(w, len("#=GC SS_cons"))
+            for nm, sq in records:
+                f.write(f"{nm.ljust(w)} {sq}\n")
+            if alphabet == "rna" or ss_cons is not None:
+                ss = ss_cons
+                if ss is None:
+                    from .engine import rna_consensus_structure
+
+                    ss = rna_consensus_structure([sq for _, sq in records])[0]
+                if len(ss) == m:
+                    f.write(f"{'#=GC SS_cons'.ljust(w)} {ss}\n")
+            f.write("//\n")
+        elif out_fmt == "clustal":
+            f.write("CLUSTAL W (CLADON) multiple sequence alignment\n\n")
+            w = max((len(nm) for nm, _ in records), default=1) + 2
+            step = wrap if wrap > 0 else 60
+            for pos in range(0, m, step):
+                for nm, sq in records:
+                    f.write(f"{nm.ljust(w)}{sq[pos:pos+step]}\n")
+                f.write("\n")
+        elif out_fmt == "a3m":
+            if n == 0:
+                return
+            ref = records[0][1]
+            keep = [c for c, ch in enumerate(ref) if ch not in "-."]
+            for nm, sq in records:
+                pieces = []
+                keep_set = set(keep)
+                for c, ch in enumerate(sq):
+                    if c in keep_set:
+                        pieces.append(ch.upper())
+                    elif ch not in "-.":
+                        pieces.append(ch.lower())
+                f.write(f">{nm}\n{''.join(pieces)}\n")
+        else:
+            raise ValueError(f"Unsupported output alignment format: {out_fmt!r}")
+
+
+def _alphabet_from_counts(letters: np.ndarray) -> str:
+    """'dna', 'rna' or 'protein' from the counts of A..Z (see cladon_detect_alphabet in cladon_native.cpp, which file streaming uses too)."""
+    import ctypes
+    from .engine import _load_native
+
+    letters = np.ascontiguousarray(letters, dtype=np.int64)
+    return ("dna", "rna", "protein")[_load_native().cladon_detect_alphabet(letters.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)))]
+
+
+def _letter_counts(text: str) -> np.ndarray:
+    codes = np.frombuffer(text.encode("ascii", errors="replace"), dtype=np.uint8)
+    byte = np.bincount(codes, minlength=256)
+    return byte[65:91] + byte[97:123]
+
+
+def detect_alphabet(seqs: Sequence[str]) -> str:
+    """Detect 'dna', 'rna', or 'protein' by comparing the evidence for a nucleotide and an amino-acid reading of the letters."""
+    return _alphabet_from_counts(sum((_letter_counts(s) for s in seqs), np.zeros(26, dtype=np.int64)))
+
 
 def _revcomp_clean_dna(seq: str) -> str:
     return seq.translate(str.maketrans("ACGTUacgtuMRWSYKVHDBmrwsykvhdb", "TGCAAtgcaaKYWSRMBDHVkywsrmbdhv"))[::-1]
@@ -268,7 +872,7 @@ def canonicalize_sequences(records: Sequence[Tuple[str, str]], alphabet: str = "
     orig_seqs = [r[1].replace("-", "").replace(".", "").upper() for r in records]
     if alphabet == "auto":
         alphabet = detect_alphabet(orig_seqs)
-    if alphabet in ("dna", "rna"):
+    if alphabet in ("dna", "rna", "codon"):
         orig_seqs = [s.replace("U", "T") for s in orig_seqs]
 
     groups: Dict[str, List[int]] = {}
@@ -309,7 +913,7 @@ def encode_flat_uint8(seqs: Sequence[str], alphabet: str) -> Tuple[np.ndarray, n
     Vectorized C-speed sequence encoding into contiguous uint8 array with 64-bit offsets
     (eliminating signed 32-bit overflow past 2.14B residues and O(N*L) Python loops).
     """
-    is_nuc = alphabet in ("dna", "rna")
+    is_nuc = alphabet in ("dna", "rna", "codon")
     lut = _DNA_LUT if is_nuc else _AA_LUT
     n = len(seqs)
     offsets = np.zeros(n + 1, dtype=np.int64)
@@ -326,19 +930,177 @@ def encode_flat_uint8(seqs: Sequence[str], alphabet: str) -> Tuple[np.ndarray, n
     return offsets, flat
 
 
+
+
+def stream_fasta_aligned_uint8(
+    path: str | os.PathLike[str],
+    alphabet: str = "auto",
+    distinguish_ambiguous: bool = False,
+    native_lib=None,
+    preserve_iupac: bool = True,
+) -> Optional[Tuple[List[str], int, str, np.ndarray]]:
+    """
+    O(1)-RAM C++ binary fread FASTA reader (with Python gzip/UTF-8 fallback) for regular FASTA files.
+    Returns None whenever the input is stdin ('-'), non-regular/FIFO, non-FASTA, N < 2, or has duplicate taxon IDs,
+    so callers cleanly fall back to full `read_alignment_with_headers()` with full format & diagnostic coverage.
+    """
+    import stat as _stat
+    if str(path) == "-":
+        return None
+    try:
+        st_m = os.stat(path).st_mode
+        if not _stat.S_ISREG(st_m):
+            return None
+    except OSError:
+        return None
+
+    try:
+        with contextlib.ExitStack() as stack:
+            f0 = _open_text_input(path, stack)
+            first_nonempty = ""
+            for raw0 in f0:
+                s0 = raw0.strip()
+                if s0:
+                    first_nonempty = s0
+                    break
+            if not first_nonempty.startswith(">"):
+                return None
+    except Exception:
+        return None
+
+    if native_lib is not None and hasattr(native_lib, "cladon_fast_scan_fasta"):
+        import ctypes
+        p_bytes = os.fsencode(path)
+        out_N = np.zeros(1, dtype=np.int32)
+        out_M = np.zeros(1, dtype=np.int32)
+        out_a = np.zeros(1, dtype=np.int32)
+        rc_s = int(native_lib.cladon_fast_scan_fasta(
+            p_bytes,
+            out_N.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            out_M.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            out_a.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        ))
+        if rc_s == -1:
+            raise ValueError("Input sequences to infer_tree() must be aligned to equal length; run align() first.")
+        if rc_s == 0:
+            N_c, M_c = int(out_N[0]), int(out_M[0])
+            alpha_c = ("dna", "rna", "protein")[int(out_a[0])] if alphabet == "auto" else alphabet
+            if N_c >= 2 and M_c > 0:
+                is_nuc_c = alpha_c in ("dna", "rna")
+                if distinguish_ambiguous:
+                    lut_c = (_DNA_IUPAC_ALN_LUT if preserve_iupac else _DNA_ALN_LUT) if is_nuc_c else _AA_ALN_LUT
+                else:
+                    lut_c = (_DNA_IUPAC_LUT if preserve_iupac else _DNA_LUT) if is_nuc_c else _AA_LUT
+                out_mat = np.empty((N_c, M_c), dtype=np.uint8)
+                nm_cap = max(4096, N_c * 64)
+                nm_buf = ctypes.create_string_buffer(nm_cap)
+                nm_off = np.zeros(N_c + 1, dtype=np.int64)
+                rc_f = int(native_lib.cladon_fast_fill_fasta(
+                    p_bytes, N_c, M_c,
+                    lut_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    out_mat.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    nm_buf, nm_cap,
+                    nm_off.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                ))
+                if rc_f == 0:
+                    raw_nm = nm_buf.raw
+                    names_c = [raw_nm[int(nm_off[i]) : int(nm_off[i + 1])].decode("ascii") for i in range(N_c)]
+                    if len(set(names_c)) != len(names_c):
+                        del out_mat
+                        return None
+                    return names_c, M_c, alpha_c, out_mat
+                del out_mat
+
+    names_raw: List[str] = []
+    lens_seen: set[int] = set()
+    need_auto = (alphabet == "auto")
+    has_letters = False
+    letters = np.zeros(26, dtype=np.int64)
+
+    def _acc_seq_meta(seq_chunks: List[str]) -> None:
+        nonlocal has_letters, letters
+        sq = "".join(seq_chunks)
+        lens_seen.add(len(sq))
+        found = _letter_counts(sq)
+        letters += found
+        has_letters = has_letters or any(ch.isalpha() for ch in sq)
+
+    with contextlib.ExitStack() as stack:
+        f1 = _open_text_input(path, stack)
+        cur_name: Optional[str] = None
+        buf: List[str] = []
+        for raw in f1:
+            line = raw.strip()
+            if not line:
+                continue
+            if line.startswith(">"):
+                if cur_name is not None:
+                    _acc_seq_meta(buf)
+                parts = line[1:].split()
+                cur_name = parts[0] if parts else ""
+                names_raw.append(cur_name)
+                buf = []
+            elif cur_name is not None:
+                buf.append("".join(line.split()))
+        if cur_name is not None:
+            _acc_seq_meta(buf)
+
+    N = len(names_raw)
+    if N < 2 or len(set(names_raw)) != N or not has_letters:
+        return None
+    if len(lens_seen) != 1:
+        raise ValueError(
+            f"Input sequences to infer_tree() must be aligned to equal length (found lengths {sorted(lens_seen)[:5]}); run align() first."
+        )
+    M = next(iter(lens_seen))
+    if M <= 0:
+        return None
+    if need_auto:
+        alphabet = _alphabet_from_counts(letters)
+
+    is_nuc = alphabet in ("dna", "rna", "codon")
+    if distinguish_ambiguous:
+        lut = (_DNA_IUPAC_ALN_LUT if preserve_iupac else _DNA_ALN_LUT) if is_nuc else _AA_ALN_LUT
+    else:
+        lut = (_DNA_IUPAC_LUT if preserve_iupac else _DNA_LUT) if is_nuc else _AA_LUT
+    lut_bytes = lut.tobytes()
+
+    out = np.empty((N, M), dtype=np.uint8)
+    with contextlib.ExitStack() as stack:
+        f2 = _open_text_input(path, stack)
+        row_idx = -1
+        col_pos = 0
+        for raw in f2:
+            line = raw.strip()
+            if not line:
+                continue
+            if line.startswith(">"):
+                row_idx += 1
+                col_pos = 0
+            else:
+                if row_idx < 0:
+                    continue
+                b = "".join(line.split()).encode("ascii", errors="replace").translate(lut_bytes)
+                nb = len(b)
+                if col_pos + nb > M:
+                    return None
+                out[row_idx, col_pos : col_pos + nb] = np.frombuffer(b, dtype=np.uint8)
+                col_pos += nb
+    return names_raw, M, alphabet, out
+
 def encode_aligned_matrix_uint8(
-    seqs: Sequence[str], alphabet: str, distinguish_ambiguous: bool = False
+    seqs: Sequence[str], alphabet: str, distinguish_ambiguous: bool = False, preserve_iupac: bool = False
 ) -> np.ndarray:
-    """Vectorized [N, M] aligned uint8 state encoding (0..S-1 canonical; S=gap; S+1=ambiguous if requested)."""
+    """Vectorized [N, M] aligned uint8 state encoding (0..S-1 canonical; S=gap; S+1=ambiguous if requested; 16+mask for DNA/RNA IUPAC)."""
     N = len(seqs)
     M = len(seqs[0]) if N > 0 else 0
     if N == 0 or M == 0:
         return np.zeros((N, M), dtype=np.uint8)
-    is_nuc = alphabet in ("dna", "rna")
+    is_nuc = alphabet in ("dna", "rna", "codon")
     if distinguish_ambiguous:
-        lut = _DNA_ALN_LUT if is_nuc else _AA_ALN_LUT
+        lut = (_DNA_IUPAC_ALN_LUT if preserve_iupac else _DNA_ALN_LUT) if is_nuc else _AA_ALN_LUT
     else:
-        lut = _DNA_LUT if is_nuc else _AA_LUT
+        lut = (_DNA_IUPAC_LUT if preserve_iupac else _DNA_LUT) if is_nuc else _AA_LUT
     out = np.empty((N, M), dtype=np.uint8)
     table = lut.tobytes()
     for i, s in enumerate(seqs):

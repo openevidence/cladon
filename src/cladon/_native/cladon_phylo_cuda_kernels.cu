@@ -105,14 +105,63 @@ LOCAL void multiply_at(const float* __restrict table, CuAt a, float scale, const
 }
 
 template<int S>
+LOCAL void pick_mat_tip(const float* __restrict A, int st, float out[S]) {
+    constexpr int L = S + 1;
+    if constexpr (S == 4) {
+        if (st >= 16 && st < 32) {
+            const int m = st & 15;
+            for (int i = 0; i < 4; ++i) {
+                float acc = 0.0f;
+                for (int k = 0; k < 4; ++k) if (m & (1 << k)) acc += A[i * L + k];
+                out[i] = acc;
+            }
+            return;
+        }
+    }
+    const int c = (st < S) ? st : S;
+    for (int i = 0; i < S; ++i) out[i] = A[i * L + c];
+}
+
+template<int S>
+LOCAL void certain_tip(int st, float out[S]) {
+    if constexpr (S == 4) {
+        if (st >= 16 && st < 32) {
+            const int m = st & 15;
+            for (int s = 0; s < 4; ++s) out[s] = (m & (1 << s)) ? 1.0f : 0.0f;
+            return;
+        }
+    }
+    const int c = (st < S) ? st : S;
+    for (int s = 0; s < S; ++s) out[s] = (c == s || c == S) ? 1.0f : 0.0f;
+}
+
+template<int S>
 LOCAL void pick_at(const float* __restrict table, CuAt a, float scale, int st, float y[S], float* __restrict dy) {
     constexpr int L = S + 1, M = (S * L + 15) / 16 * 16;
     const float* v = table + (size_t)a.node * 3 * M;
     const float* f = v + M;
     const float* s = f + M;
     const float d = a.off, d2 = 2.0f * d;
+    if constexpr (S == 4) {
+        if (st >= 16 && st < 32) {
+            const int m = st & 15;
+            for (int i = 0; i < 4; ++i) {
+                float acc = 0.0f, dacc = 0.0f;
+                for (int k = 0; k < 4; ++k) if (m & (1 << k)) {
+                    const int idx = i * L + k;
+                    float val = fused(d, fused(d, s[idx], f[idx]), v[idx]);
+                    acc += (val > 0.0f ? val : 0.0f);
+                    if (dy) dacc += scale * fused(d2, s[idx], f[idx]);
+                }
+                y[i] = acc;
+                if (dy) dy[i] = dacc;
+            }
+            return;
+        }
+    }
+    const int c = (st < S) ? st : S;
     for (int i = 0; i < S; ++i) {
-        const int idx = i * L + st;
+        const int idx = i * L + c;
         float val = fused(d, fused(d, s[idx], f[idx]), v[idx]);
         y[i] = val > 0.0f ? val : 0.0f;
         if (dy) dy[i] = scale * fused(d2, s[idx], f[idx]);
@@ -189,7 +238,7 @@ __device__ __forceinline__ void sweep_level_kernel(LaunchCtx<S> ctx, int r, cons
                 o[i] = z;
             }
         } else {
-            for (int i = 0; i < S; ++i) o[i] = A[i * L + st];
+            pick_mat_tip<S>(A, st, o);
         }
     } else {
         float fa[S], fb[S], x[S]; int ea, eb;
@@ -506,7 +555,7 @@ __device__ __forceinline__ void root_like_kernel(LaunchCtx<S> ctx, int r, CuEdge
     } else if (root_e.tip >= 0) {
         const float* A = ctx.P + ((size_t)r * ctx.E + (ctx.E - 1)) * M;
         const int st = tip_state<S>(ctx, root_e.tip, site);
-        for (int i = 0; i < S; ++i) lf[i] = A[i * L + st];
+        pick_mat_tip<S>(A, st, lf);
         normalize<S>(lf, le);
     } else {
         float fa[S], fb[S], x[S]; int ea, eb;
@@ -520,7 +569,7 @@ __device__ __forceinline__ void root_like_kernel(LaunchCtx<S> ctx, int r, CuEdge
     float xf[S]; int xe = le;
     if (root_e.bey_tip >= 0) {
         const int st = tip_state<S>(ctx, root_e.bey_tip, site);
-        for (int s = 0; s < S; ++s) xf[s] = (st == s || st == S) ? 1.0f : 0.0f;
+        certain_tip<S>(st, xf);
     } else {
         float fa[S], fb[S]; int ea, eb;
         load_msg<S>(ctx, root_e.bey0, site, fa, ea);
@@ -560,7 +609,7 @@ __device__ __forceinline__ void down_eval_kernel(LaunchCtx<S> ctx, int r, const 
     } else if (ce.tip >= 0) {
         const float* A = ctx.P + ((size_t)r * E + i) * M;
         const int st = tip_state<S>(ctx, ce.tip, site);
-        for (int s = 0; s < S; ++s) own_f[s] = A[s * L + st];
+        pick_mat_tip<S>(A, st, own_f);
         normalize<S>(own_f, own_e);
     } else {
         float fa[S], fb[S], x[S]; int ea, eb;
@@ -576,7 +625,7 @@ __device__ __forceinline__ void down_eval_kernel(LaunchCtx<S> ctx, int r, const 
     float bey_f[S];
     if (ce.bey_tip >= 0) {
         const int st = tip_state<S>(ctx, ce.bey_tip, site);
-        for (int s = 0; s < S; ++s) bey_f[s] = (st == s || st == S) ? 1.0f : 0.0f;
+        certain_tip<S>(st, bey_f);
     } else {
         float fa[S], fb[S]; int ea, eb;
         load_msg<S>(ctx, ce.bey0, site, fa, ea);
@@ -614,7 +663,7 @@ __device__ __forceinline__ void down_eval_kernel(LaunchCtx<S> ctx, int r, const 
 
     float below[S];
     if (ce.tip >= 0) {
-        for (int s = 0; s < S; ++s) below[s] = (st_tip == s || st_tip == S) ? 1.0f : 0.0f;
+        certain_tip<S>(st_tip, below);
         k *= two_pow(own_e);
     } else {
         float fa[S], fb[S]; int ea, eb;

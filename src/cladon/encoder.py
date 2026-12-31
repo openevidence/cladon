@@ -1,10 +1,12 @@
 """
 Self-contained CLADON-ESM35 structural-evolutionary protein encoder (zero `transformers` dependency).
 Runs in exact FP32 on CPU and accelerated FP16 Tensor-Core precision (with FP32 LayerNorm & Softmax) on CUDA GPU,
-with automatic pure-C++20/AVX2 CladonHybrid fallback when PyTorch is not installed.
+PyTorch is optional: native C++20 and CUDA code run the same weights without it.
 """
 from __future__ import annotations
+import contextlib
 import gc
+import http.client
 import os
 import threading
 import warnings
@@ -208,16 +210,91 @@ _CUDA_ESM_LOADED_KEY: Optional[Tuple[str, str]] = None
 _CUDA_ESM_LOCK = threading.Lock()
 
 
+WEIGHTS_NAME = "cladon_esm35.pt"
+WEIGHTS_URL = f"https://github.com/openevidence/cladon/releases/download/weights-esm35-v1/{WEIGHTS_NAME}"
+WEIGHTS_SHA256 = "9d4e711135bf53c15717cdff8f5b244ebef70898e1d5cf5d7673a4a9af0737f2"
+_WEIGHTS_PROBLEM: Optional[str] = None
+_WEIGHTS_LOCK = threading.Lock()
+
+
+def weights_problem() -> Optional[str]:
+    """Why the weights of the protein encoder could not be had, if so."""
+    return _WEIGHTS_PROBLEM
+
+
+def _weights_cache_dir() -> str:
+    given = os.environ.get("CLADON_CACHE_DIR")
+    if given:
+        return os.path.expanduser(given)
+    return os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "cladon")
+
+
+def _sha256(path: str) -> str:
+    import hashlib
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        while block := f.read(1 << 20):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _download_weights(url: str, target: str) -> None:
+    """Fetch the weights to `target`. The file appears there only once it is complete and its SHA-256 is right."""
+    import sys
+    import tempfile
+    import urllib.request
+    folder = os.path.dirname(target)
+    os.makedirs(folder, exist_ok=True)
+    fd, part = tempfile.mkstemp(dir=folder, prefix=WEIGHTS_NAME + ".")
+    try:
+        print(f"cladon: downloading the protein encoder (64 MB, once) to {target}", file=sys.stderr, flush=True)
+        with os.fdopen(fd, "wb") as out, urllib.request.urlopen(url, timeout=30) as src:
+            while block := src.read(1 << 20):
+                out.write(block)
+        found = _sha256(part)
+        if found != WEIGHTS_SHA256:
+            raise ValueError(f"SHA-256 is {found}, expected {WEIGHTS_SHA256}")
+        os.chmod(part, 0o644)
+        os.replace(part, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(part)
+        raise
+
+
 def resolve_esm35_weights_path() -> Optional[str]:
-    candidates = [
-        os.environ.get("CLADON_ESM35_WEIGHTS", ""),
-        os.path.join(os.path.dirname(__file__), "data", "cladon_esm35.pt"),
-        os.path.expanduser("~/.cache/cladon/cladon_esm35.pt"),
-    ]
-    for p in candidates:
-        if p and os.path.exists(p):
-            return p
-    return None
+    """Weights of the protein encoder: the file named by CLADON_WEIGHTS_PATH, one inside the package (source checkouts), or the cached
+    download. The download happens at the first protein alignment, from GitHub (or CLADON_WEIGHTS_URL), into
+    CLADON_CACHE_DIR (default ~/.cache/cladon). None if it cannot be had; weights_problem() then says why."""
+    global _WEIGHTS_PROBLEM
+    for variable in ("CLADON_WEIGHTS_PATH", "CLADON_ESM35_WEIGHTS"):
+        given = os.environ.get(variable)
+        if given:
+            if not os.path.isfile(given):
+                raise FileNotFoundError(f"{variable} names a file that does not exist: {given}")
+            return given
+    packaged = os.path.join(os.path.dirname(__file__), "data", WEIGHTS_NAME)
+    if os.path.isfile(packaged):
+        return packaged
+    with _WEIGHTS_LOCK:
+        if _WEIGHTS_PROBLEM is not None:                    # tried before in this process
+            return None
+        cached = os.path.join(_weights_cache_dir(), f"{WEIGHTS_SHA256[:16]}-{WEIGHTS_NAME}")
+        if os.path.isfile(cached):
+            if _sha256(cached) == WEIGHTS_SHA256:
+                return cached
+            with contextlib.suppress(OSError):
+                os.unlink(cached)
+        url = os.environ.get("CLADON_WEIGHTS_URL") or WEIGHTS_URL
+        try:
+            _download_weights(url, cached)
+            return cached
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            _WEIGHTS_PROBLEM = (
+                f"The protein encoder could not be downloaded from {url} ({exc}). Without a network, fetch that file elsewhere and set "
+                "CLADON_WEIGHTS_PATH to it."
+            )
+            return None
 
 
 def _load_pt_zip_tensors_no_torch(wpath: str) -> dict:

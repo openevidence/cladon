@@ -1,12 +1,12 @@
 # Third-Party Notices and Attribution
 
-CLADON builds upon and bundles components derived from the following open-source projects and scientific resources.
+CLADON builds upon and distributes components derived from the following open-source projects and scientific resources.
 
 ---
 
 ## Meta FAIR ESM-2 (`facebook/esm2_t12_35M_UR50D`)
 
-The bundled protein encoder weights (`cladon_esm35.pt`) incorporate a fine-tuned 12-layer, 33.5M-parameter **ESM-2** transformer backbone (`facebook/esm2_t12_35M_UR50D`) originally trained and released by Meta Platforms, Inc. (FAIR) under the MIT License, together with lightweight projection heads trained for local 3Di structural-state and position-specific scoring matrix (PSSM) prediction.
+The protein encoder weights (`cladon_esm35.pt`, downloaded on first use) incorporate a fine-tuned 12-layer, 33.5M-parameter **ESM-2** transformer backbone (`facebook/esm2_t12_35M_UR50D`) originally trained and released by Meta Platforms, Inc. (FAIR) under the MIT License, together with lightweight projection heads trained for local 3Di structural-state and position-specific scoring matrix (PSSM) prediction.
 
 - **Citation:** Zeming Lin, Halil Akin, Roshan Rao, Brian Hie, Zhongkai Zhu, Wenting Lu, Nikita Smetanin, Robert Verkuil, Ori Kabeli, Yaniv Shmueli, Allan dos Santos Costa, Maryam Fazel-Zarandi, Tom Sercu, Salvatore Candido, Alexander Rives. *Evolutionary-scale prediction of atomic-level protein structure with a language model.* **Science** 379(6637), 1123–1130 (2023). https://doi.org/10.1126/science.ade2574
 - **Source repository:** https://github.com/facebookresearch/esm

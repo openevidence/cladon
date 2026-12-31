@@ -282,21 +282,50 @@ def test_empty_and_nonsequence_inputs_raise_value_error_and_nonzero_cli(tmp_path
         cl.infer_tree(one_fa, alphabet="dna")
 
 
-def test_long_rna_emits_400nt_local_folding_span_warning():
-    """RNA alignment with sequences > 400 nt emits one concise UserWarning noting the
-    400-nt local base-pair folding span, while <= 400-nt RNA emits no warning."""
+def test_long_rna_has_no_folding_span_limit_and_no_warning():
+    """RNA of any length is aligned without a warning, and base pairs may span more than the 400 nt that used to be the limit."""
+    import random
     import warnings
 
-    cl = cladon.Cladon(device="cpu")
-    short_rna = [("r0", "AUGC" * 50), ("r1", "AUGC" * 50)]
-    with warnings.catch_warnings(record=True) as w_short:
+    rng = random.Random(1)
+    pair = {"A": "U", "U": "A", "G": "C", "C": "G"}
+    stem, middle = "GGCUGACCGUAGGCUC", "".join(rng.choice("ACAUAAUC") for _ in range(420))
+    rna = stem + middle + "".join(pair[c] for c in reversed(stem))
+    with warnings.catch_warnings(record=True) as seen:
         warnings.simplefilter("always")
-        cl.align(short_rna, alphabet="rna", run_null_calibration=False)
-    assert not any("400-nt" in str(x.message) for x in w_short)
+        res = cladon.Cladon(device="cpu").align([("r0", rna), ("r1", rna)], alphabet="rna", run_null_calibration=False)
+    assert not seen
+    assert res.consensus_structure.startswith("(" * 16) and res.consensus_structure.endswith(")" * 16)
 
-    long_rna = [("r0", "AUGC" * 110), ("r1", "AUGC" * 110)]
-    with warnings.catch_warnings(record=True) as w_long:
-        warnings.simplefilter("always")
-        cl.align(long_rna, alphabet="rna", run_null_calibration=False)
-    hits = [x for x in w_long if issubclass(x.category, UserWarning) and "400-nt" in str(x.message)]
-    assert len(hits) == 1 and "dna" in str(hits[0].message).lower()
+
+def test_parse_fasta_utf8_bom_and_crlf_preserves_first_record(tmp_path):
+    """Windows/Excel UTF-8-BOM (plain or gzipped) with CRLF line endings must preserve record #1."""
+    import gzip
+    from cladon.io import parse_fasta
+
+    raw = b"\xef\xbb\xbf>s1\r\nACGTACGT\r\n>s2\r\nACGTACGA\r\n>s3\r\nTCGTACGT\r\n>s4\r\nTCGTACGA\r\n"
+    fa = tmp_path / "bom_crlf.fa"
+    fa.write_bytes(raw)
+    fa_gz = tmp_path / "bom_crlf.fa.gz"
+    with gzip.open(fa_gz, "wb") as f:
+        f.write(raw)
+
+    for p in (fa, fa_gz):
+        recs = parse_fasta(p)
+        assert [nm for nm, _ in recs] == ["s1", "s2", "s3", "s4"], recs
+        assert recs[0] == ("s1", "ACGTACGT")
+
+
+def test_infer_tree_rejects_duplicate_sequence_names():
+    """Duplicate taxon names in infer_tree() must raise ValueError instead of emitting invalid duplicate-leaf Newick."""
+    import pytest
+
+    cl = cladon.Cladon(device="cpu")
+    recs = [
+        ("dup_leaf", "ACGTACGTACGTACGT"),
+        ("dup_leaf", "ACGTACGTACGTACGA"),
+        ("uniq_a",   "TCGTACGTACGTACGT"),
+        ("uniq_b",   "TCGTACGTACGTACGA"),
+    ]
+    with pytest.raises(ValueError, match="Duplicate taxon ID"):
+        cl.infer_tree(recs, alphabet="dna")

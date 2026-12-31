@@ -15,7 +15,7 @@
 #include <mutex>
 #include "cladon_phylo_core.hpp"
 #include "cladon_pair_engine.hpp"
-#include "cladon_rna_structure.hpp"
+#include "cladon_rna_align.hpp"
 #include "cladon_msa_core.hpp"
 #include "cladon_msa_cuda_host.hpp"
 #include <queue>
@@ -1930,6 +1930,16 @@ struct UnifiedSolver {
                     vector<vector<int>> comps(K);
                     for (int u = 0; u < K; ++u) { comp_id[u] = uf_find(u); comps[comp_id[u]].push_back(u); }
 
+                    // Every RNA folds again with what its homologs pair at the columns they share in the current alignment.
+                    vector<rna_struct::RnaSeqFold> informed = seg_rna_folds;
+                    for (const auto& G : comps) {
+                        if (G.size() < 2) continue;
+                        vector<rna_struct::FamilyMember> members;
+                        for (int v : G) members.push_back({aa_flat + offsets[bs[v].u] + bs[v].from, bs[v].len(), &seg_rna_folds[v], col[v].data(), (double)w[v]});
+                        auto f = rna_struct::fold_with_family(rna_struct::FamilyPairs(std::move(members), cur_M), par);
+                        for (size_t gi = 0; gi < G.size(); ++gi) informed[G[gi]] = std::move(f[gi]);
+                    }
+
                     vector<pairs::Sparse> P_cand = P_init_sc;
                     bool any_updated = false;
 
@@ -1968,9 +1978,7 @@ struct UnifiedSolver {
                             #pragma omp parallel if (par && g_edges.size() >= 4)
 #endif
                             {
-                                pairs::Work pwork_r;
-                                pairs::Sparse sp0_r, sp1_r;
-                                vector<float> S_nr, S_fr, E_mr;
+                                rna_struct::AlignWork rwork;
 #ifdef _OPENMP
                                 #pragma omp for schedule(dynamic, 1)
 #endif
@@ -1980,83 +1988,13 @@ struct UnifiedSolver {
                                     if (y * (y - 1) / 2 > e) --y;
                                     const int x = e - y * (y - 1) / 2;
                                     pairs::Sparse& Q = P_cand[e];
-                                    const int Lx = Q.rows, Ly = Q.cols;
-                                    const auto& fx = seg_rna_folds[x];
-                                    const auto& fy = seg_rna_folds[y];
-                                    if (Lx < 6 || Ly < 6 || fx.arcs.empty() || fy.arcs.empty() || (int64_t)Lx * (int64_t)Ly > 4000000LL) continue;
-
+                                    const auto& fx = informed[x];
+                                    const auto& fy = informed[y];
+                                    if (Q.rows < 6 || Q.cols < 6 || fx.arcs.empty() || fy.arcs.empty()) continue;
                                     const float l_pair = (float)std::log(1.0 / rna_struct::rna_null_pair_prob_ab(&seg_pi[(size_t)x * A_dim], &seg_pi[(size_t)y * A_dim]));
-                                    const size_t wide_r = ((size_t)Ly + 15) / 16 * 16;
-                                    S_nr.assign((size_t)Lx * wide_r, 0.0f);
-                                    S_fr.assign((size_t)Lx * wide_r, 0.0f);
-                                    const uint8_t* aax = aa_flat + offsets[bs[x].u] + bs[x].from;
-                                    const uint8_t* aay = aa_flat + offsets[bs[y].u] + bs[y].from;
-                                    const float* lmn = log_M_seq[0].data();
-                                    const float* lmf = log_M_seq[1].data();
-                                    bool any_arc_hit = false;
-                                    for (int i = 0; i < Lx; ++i) {
-                                        const uint8_t ax = aax[i];
-                                        float* sn = S_nr.data() + (size_t)i * wide_r;
-                                        float* sf = S_fr.data() + (size_t)i * wide_r;
-                                        if (ax < A_dim) {
-                                            const float* rn = lmn + (size_t)ax * A_dim;
-                                            const float* rf = lmf + (size_t)ax * A_dim;
-                                            for (int j = 0; j < Ly; ++j) {
-                                                const uint8_t ay = aay[j];
-                                                if (ay < A_dim) { sn[j] = w_seq * rn[ay]; sf[j] = w_seq * rf[ay]; }
-                                            }
-                                        }
-                                        if (fx.p_left[i] + fx.p_right[i] >= 0.01f) {
-                                            for (int ax_i = fx.arc_off[i]; ax_i < fx.arc_off[i + 1]; ++ax_i) {
-                                                const int ip = fx.arcs[ax_i].partner;
-                                                const float b_x = fx.arcs[ax_i].p;
-                                                const bool open_5 = (ip > i);
-                                                for (int q = Q.start[ip]; q < Q.start[ip + 1]; ++q) {
-                                                    const int jp = Q.col[q];
-                                                    const float bxp0 = b_x * Q.p[q];
-                                                    if (bxp0 < 1e-4f) continue;
-                                                    for (int ay_i = fy.arc_off[jp]; ay_i < fy.arc_off[jp + 1]; ++ay_i) {
-                                                        const int j = fy.arcs[ay_i].partner;
-                                                        if ((jp > j) != open_5) continue;
-                                                        if (fy.p_left[j] + fy.p_right[j] < 0.01f) continue;
-                                                        const float bonus = bxp0 * fy.arcs[ay_i].p * l_pair;
-                                                        sn[j] += bonus; sf[j] += bonus;
-                                                        any_arc_hit = true;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if (!any_arc_hit) continue;
-                                    E_mr.resize((size_t)Lx * wide_r);
-                                    pairs::scale_exp_rows(S_nr.data(), E_mr.data(), Lx, Ly, wide_r, 1.0f);
-                                    pairs::sum_alignments(Lx, Ly, E_mr.data(), wide_r, gaps, 5e-4f, sp0_r, pwork_r, S_nr.data(), wide_r, 1.0f);
-                                    pairs::scale_exp_rows(S_fr.data(), E_mr.data(), Lx, Ly, wide_r, 1.0f);
-                                    pairs::sum_alignments(Lx, Ly, E_mr.data(), wide_r, gaps, 5e-4f, sp1_r, pwork_r, S_fr.data(), wide_r, 1.0f);
-                                    const double df_r = std::clamp(sp0_r.log_z - sp1_r.log_z, -16.0, 16.0);
-                                    const float w0_r = (float)(1.0 / (1.0 + std::exp(-df_r))), w1_r = 1.0f - w0_r;
-                                    pairs::Sparse R_dp;
-                                    R_dp.rows = Lx; R_dp.cols = Ly;
-                                    R_dp.log_z = (double)w0_r * sp0_r.log_z + (double)w1_r * sp1_r.log_z;
-                                    R_dp.mean_max_p = w0_r * sp0_r.mean_max_p + w1_r * sp1_r.mean_max_p;
-                                    R_dp.exp_score_per_res = w0_r * sp0_r.exp_score_per_res + w1_r * sp1_r.exp_score_per_res;
-                                    R_dp.start.assign(Lx + 1, 0);
-                                    R_dp.alone_x.resize(Lx); R_dp.alone_y.resize(Ly);
-                                    for (int i = 0; i < Lx; ++i) R_dp.alone_x[i] = w0_r * sp0_r.alone_x[i] + w1_r * sp1_r.alone_x[i];
-                                    for (int j = 0; j < Ly; ++j) R_dp.alone_y[j] = w0_r * sp0_r.alone_y[j] + w1_r * sp1_r.alone_y[j];
-                                    for (int i = 0; i < Lx; ++i) {
-                                        int p0 = sp0_r.start[i], e0 = sp0_r.start[i + 1], p1 = sp1_r.start[i], e1_i = sp1_r.start[i + 1];
-                                        while (p0 < e0 || p1 < e1_i) {
-                                            int c = 0; float val = 0.0f;
-                                            if (p0 < e0 && (p1 >= e1_i || sp0_r.col[p0] < sp1_r.col[p1])) { c = sp0_r.col[p0]; val = w0_r * sp0_r.p[p0++]; }
-                                            else if (p1 < e1_i && (p0 >= e0 || sp1_r.col[p1] < sp0_r.col[p0])) { c = sp1_r.col[p1]; val = w1_r * sp1_r.p[p1++]; }
-                                            else { c = sp0_r.col[p0]; val = w0_r * sp0_r.p[p0++] + w1_r * sp1_r.p[p1++]; }
-                                            if (val >= 5e-4f) { R_dp.col.push_back(c); R_dp.p.push_back(val); }
-                                        }
-                                        R_dp.start[i + 1] = (int)R_dp.col.size();
-                                    }
-                                    Q = std::move(R_dp);
-                                    pm_hit.store(true, std::memory_order_relaxed);
+                                    if (rna_struct::pair_match_posterior(
+                                            aa_flat + offsets[bs[x].u] + bs[x].from, aa_flat + offsets[bs[y].u] + bs[y].from, fx, fy,
+                                            log_M_seq[0].data(), log_M_seq[1].data(), w_seq, l_pair, gaps, Q, rwork)) pm_hit.store(true, std::memory_order_relaxed);
                                 }
                             }
                             if (pm_hit.load(std::memory_order_relaxed)) any_updated = true;
@@ -2093,35 +2031,41 @@ struct UnifiedSolver {
                         }
 
                         vector<pairs::Sparse> tpl_post(G.size());
-                        vector<vector<int>> u_m_to_mg(G.size());
+                        vector<vector<int>> u_m_to_mg(G.size()), g_cols(G.size());
+                        vector<rna_struct::FamilyMember> members;
+                        for (size_t gi = 0; gi < G.size(); ++gi) {
+                            const int v = G[gi];
+                            g_cols[gi].resize(bs[v].len());
+                            for (int i = 0; i < bs[v].len(); ++i) g_cols[gi][i] = used_c[col[v][i]];
+                            members.push_back({aa_flat + offsets[bs[v].u] + bs[v].from, bs[v].len(), &informed[v], g_cols[gi].data(), (double)w[v]});
+                        }
+                        const rna_struct::FamilyPairs family(std::move(members), M_G);
 #ifdef _OPENMP
                         #pragma omp parallel if (par && G.size() >= 4)
 #endif
                         {
-                            pairs::Work pwork_t;
-                            pairs::Sparse sp0, sp1;
-                            vector<double> cm0, cm1;
+                            rna_struct::AlignWork rwork;
+                            rna_struct::TemplatePosterior tp;
 #ifdef _OPENMP
                             #pragma omp for schedule(dynamic, 1)
 #endif
                             for (int gi = 0; gi < (int)G.size(); ++gi) {
                                 const int u = G[gi];
                                 const int Lu = bs[u].len();
-                                if (Lu <= 0 || (int64_t)M_G * (int64_t)Lu > 4000000LL) continue;
-                                vector<int> m_to_mg;
-                                m_to_mg.reserve(M_G);
-                                for (int mg = 0; mg < M_G; ++mg) {
-                                    int cnt = 0;
-                                    for (int v : G) if (v != u && at_g[(size_t)v * M_G + mg] >= 0) { cnt = 1; break; }
-                                    if (cnt) m_to_mg.push_back(mg);
-                                }
-                                const int Mu = (int)m_to_mg.size();
-                                if (Mu <= 0) continue;
-                                u_m_to_mg[gi] = m_to_mg;
-
+                                if (Lu <= 0) continue;
                                 double w_tot = 0.0;
                                 for (int v : G) if (v != u) w_tot += (double)w[v];
                                 if (w_tot <= 0.0) continue;
+
+                                // Template = the columns that hold a residue of any other sequence.
+                                vector<int> m_to_mg, mg_to_m(M_G, -1);
+                                for (int mg = 0; mg < M_G; ++mg) {
+                                    bool other = false;
+                                    for (int v : G) if (v != u && at_g[(size_t)v * M_G + mg] >= 0) { other = true; break; }
+                                    if (other) { mg_to_m[mg] = (int)m_to_mg.size(); m_to_mg.push_back(mg); }
+                                }
+                                const int Mu = (int)m_to_mg.size();
+                                if (Mu <= 0) continue;
 
                                 pairs::TemplateSteps ts;
                                 ts.e1 = e1_r; ts.e2 = e2_r;
@@ -2193,164 +2137,13 @@ struct UnifiedSolver {
                                 ts.mm[Mu] = ts.dm[Mu] = none_r * (1.0 - op_r);
                                 ts.md[Mu] = ts.dd[Mu] = none_r * op_r;
 
-                                auto run_lut = [&](const float* E_lut, pairs::Sparse& sp_o, vector<double>& cm_o) {
-                                    auto eval_s = [&](int c0, int c1, float* buf, size_t wide) {
-                                        for (int c = c0; c < c1; ++c) {
-                                            const float* lr = E_lut + (size_t)c * A_dim;
-                                            float* dst = buf + (size_t)(c - c0) * wide;
-                                            dst[0] = 0.0f;
-                                            for (int j = 0; j < Lu; ++j) dst[j + 1] = (aa_q[j] < 4) ? lr[aa_q[j]] : 1.0f;
-                                            if (wide > (size_t)Lu + 1) std::memset(dst + Lu + 1, 0, (wide - Lu - 1) * sizeof(float));
-                                        }
-                                    };
-                                    pairs::sum_template(Mu, Lu, eval_s, ts, 1e-3f, sp_o, cm_o, pwork_t);
-                                };
-                                run_lut(Q_seq_n.data(), sp0, cm0);
-                                run_lut(Q_seq_f.data(), sp1, cm1);
-
-                                // 16-state Helix-CTMC consensus RNA covariance-model pass
-                                vector<rna_struct::RnaSeqFold> g_folds;
-                                vector<vector<int>> g_cols;
-                                vector<float> g_w;
-                                vector<int> g_u, g_from;
-                                g_folds.reserve(G.size()); g_cols.reserve(G.size()); g_w.reserve(G.size());
-                                g_u.reserve(G.size()); g_from.reserve(G.size());
-                                for (int v : G) {
-                                    if (v == u) continue;
-                                    g_folds.push_back(seg_rna_folds[v]);
-                                    vector<int> cv(bs[v].len(), -1);
-                                    const int64_t g0_v = offsets[bs[v].u] + bs[v].from;
-                                    for (int m_i = 0; m_i < Mu; ++m_i) {
-                                        const int64_t gr_v = at_g[(size_t)v * M_G + m_to_mg[m_i]];
-                                        if (gr_v >= 0) {
-                                            const int ri = (int)(gr_v - g0_v);
-                                            if (ri >= 0 && ri < bs[v].len()) cv[ri] = m_i;
-                                        }
-                                    }
-                                    g_cols.push_back(std::move(cv));
-                                    g_w.push_back(w[v]);
-                                    g_u.push_back(bs[v].u);
-                                    g_from.push_back(bs[v].from);
-                                }
-                                rna_struct::ConsensusRnaTemplate cm_loo;
-                                cm_loo.build((int)g_folds.size(), Mu, g_folds, g_cols, g_w, aa_flat, offsets, g_u, g_from);
-                                bool any_bp = false;
-                                for (int m = 0; m < Mu; ++m) if (cm_loo.best_partner[m] >= 0) { any_bp = true; break; }
-                                if (any_bp) {
-                                    rna_struct::RnaHelixCTMC hctmc;
-                                    hctmc.init(q_pi.data(), t_near_seq, t_far_seq);
-                                    const auto& fq_u = seg_rna_folds[u];
-                                    const double inv_Lu = 1.0 / (double)std::max(1, Lu);
-                                    const double df1 = std::clamp(sp0.log_z - sp1.log_z, -16.0, 16.0);
-                                    const float w0_1 = (float)(1.0 / (1.0 + std::exp(-df1))), w1_1 = 1.0f - w0_1;
-                                    vector<int> p1_off(Mu + 1, 0), p1_col;
-                                    vector<float> p1_val;
-                                    for (int m = 0; m < Mu; ++m) {
-                                        int a0 = sp0.start[m], b0_e = sp0.start[m + 1], a1 = sp1.start[m], b1_e = sp1.start[m + 1];
-                                        while (a0 < b0_e || a1 < b1_e) {
-                                            int j = 0; float val = 0.0f;
-                                            if (a0 < b0_e && (a1 >= b1_e || sp0.col[a0] < sp1.col[a1])) { j = sp0.col[a0]; val = w0_1 * sp0.p[a0++]; }
-                                            else if (a1 < b1_e && (a0 >= b0_e || sp1.col[a1] < sp0.col[a0])) { j = sp1.col[a1]; val = w1_1 * sp1.p[a1++]; }
-                                            else { j = sp0.col[a0]; val = w0_1 * sp0.p[a0++] + w1_1 * sp1.p[a1++]; }
-                                            if (val >= 1e-3f) { p1_col.push_back(j); p1_val.push_back(val); }
-                                        }
-                                        p1_off[m + 1] = (int)p1_col.size();
-                                    }
-                                    const size_t wide_cm = ((size_t)Lu + 15) / 16 * 16;
-                                    vector<float> E_cm((size_t)Mu * wide_cm, 1.0f);
-                                    auto run_cm_loo = [&](int ti, const float* E_lut, pairs::Sparse& sp_out, vector<double>& cm_out) {
-                                        for (int m = 0; m < Mu; ++m) {
-                                            float* er = E_cm.data() + (size_t)m * wide_cm;
-                                            const float* lr = E_lut + (size_t)m * A_dim;
-                                            const int mp = cm_loo.best_partner[m];
-                                            if (mp < 0) {
-                                                for (int j = 0; j < Lu; ++j) er[j] = (aa_q[j] < 4) ? lr[aa_q[j]] : 1.0f;
-                                            } else {
-                                                const float pc = 0.5f * cm_loo.best_weight[m];
-                                                const bool open_5 = (mp > m);
-                                                const double mu_sp = (double)cm_loo.mean_span[m];
-                                                const double tau_sp = std::max(1.0, (double)cm_loo.tau_span[m]);
-                                                const double mu_pp = (double)cm_loo.mean_ppos[m];
-                                                const double tau_pp = std::max(1e-3, tau_sp * inv_Lu);
-                                                const float* df16 = cm_loo.dinuc_freq.data() + (size_t)m * 16;
-                                                float full_odds[16];
-                                                for (int cd = 0; cd < 16; ++cd) {
-                                                    double so = 0.0;
-                                                    for (int ab = 0; ab < 16; ++ab) so += (double)df16[ab] * (double)hctmc.M_pair[ti][ab * 16 + cd];
-                                                    full_odds[cd] = (float)std::max(1e-8, so);
-                                                }
-                                                const int s0 = p1_off[mp], s1 = p1_off[mp + 1];
-                                                for (int j = 0; j < Lu; ++j) {
-                                                    const uint8_t cb = aa_q[j];
-                                                    const float e_unp = (cb < 4) ? lr[cb] : 1.0f;
-                                                    if (cb >= 4) { er[j] = 1.0f; continue; }
-                                                    double p_seq = 0.0, r_seq = 0.0;
-                                                    for (int k = s0; k < s1; ++k) {
-                                                        const int jp = p1_col[k];
-                                                        if (open_5 ? (jp < j + 4) : (jp > j - 4)) continue;
-                                                        const uint8_t db = aa_q[jp];
-                                                        if (db >= 4) continue;
-                                                        p_seq += (double)p1_val[k];
-                                                        r_seq += (double)p1_val[k] * (double)full_odds[4 * cb + db];
-                                                    }
-                                                    double p_rem = std::max(0.0, 1.0 - p_seq);
-                                                    double p_fld = 0.0, r_fld = 0.0;
-                                                    if (p_rem > 1e-4 && !fq_u.arcs.empty()) {
-                                                        for (int aq = fq_u.arc_off[j]; aq < fq_u.arc_off[j + 1]; ++aq) {
-                                                            const int jp = fq_u.arcs[aq].partner;
-                                                            if (open_5 ? (jp < j + 4) : (jp > j - 4)) continue;
-                                                            const uint8_t db = aa_q[jp];
-                                                            if (db >= 4) continue;
-                                                            const double g_geom = std::exp(
-                                                                -std::fabs((double)std::abs(jp - j) - mu_sp) / tau_sp
-                                                                -std::fabs((double)jp * inv_Lu - mu_pp) / tau_pp
-                                                            );
-                                                            const double wf = (double)fq_u.arcs[aq].p * g_geom;
-                                                            p_fld += wf;
-                                                            r_fld += wf * (double)full_odds[4 * cb + db];
-                                                        }
-                                                        if (p_fld > p_rem) {
-                                                            const double sc = p_rem / p_fld;
-                                                            p_fld = p_rem; r_fld *= sc;
-                                                        }
-                                                    }
-                                                    const double p_del = std::max(0.0, 1.0 - p_seq - p_fld);
-                                                    const double r_tot = std::max(1e-6, p_del * (double)e_unp + r_seq + r_fld);
-                                                    er[j] = (float)(std::pow((double)std::max(1e-6f, e_unp), 1.0 - (double)pc) * std::pow(r_tot, (double)pc));
-                                                }
-                                            }
-                                        }
-                                        auto eval_s = [&](int c0, int c1, float* buf_s, size_t wide) {
-                                            for (int c = c0; c < c1; ++c) {
-                                                float* dst = buf_s + (size_t)(c - c0) * wide;
-                                                dst[0] = 0.0f;
-                                                std::memcpy(dst + 1, E_cm.data() + (size_t)c * wide_cm, (size_t)Lu * sizeof(float));
-                                                if (wide > (size_t)Lu + 1) std::memset(dst + Lu + 1, 0, (wide - Lu - 1) * sizeof(float));
-                                            }
-                                        };
-                                        pairs::sum_template(Mu, Lu, eval_s, ts, 1e-3f, sp_out, cm_out, pwork_t);
-                                    };
-                                    run_cm_loo(0, Q_seq_n.data(), sp0, cm0);
-                                    run_cm_loo(1, Q_seq_f.data(), sp1, cm1);
-                                }
-
-                                // Blend near/far template posteriors into tpl_post[gi]
-                                const double diff_l = std::clamp(sp0.log_z - sp1.log_z, -16.0, 16.0);
-                                const float w0_l = (float)(1.0 / (1.0 + std::exp(-diff_l))), w1_l = 1.0f - w0_l;
-                                pairs::Sparse& tp = tpl_post[gi];
-                                tp.rows = Mu; tp.cols = Lu;
-                                tp.start.assign(Mu + 1, 0);
-                                for (int m = 0; m < Mu; ++m) {
-                                    int a0 = sp0.start[m], b0_e = sp0.start[m + 1], a1 = sp1.start[m], b1_e = sp1.start[m + 1];
-                                    while (a0 < b0_e || a1 < b1_e) {
-                                        int j = 0; float val = 0.0f;
-                                        if (a0 < b0_e && (a1 >= b1_e || sp0.col[a0] < sp1.col[a1])) { j = sp0.col[a0]; val = w0_l * sp0.p[a0++]; }
-                                        else if (a1 < b1_e && (a0 >= b0_e || sp1.col[a1] < sp0.col[a0])) { j = sp1.col[a1]; val = w1_l * sp1.p[a1++]; }
-                                        else { j = sp0.col[a0]; val = w0_l * sp0.p[a0++] + w1_l * sp1.p[a1++]; }
-                                        if (val >= 1e-3f) { tp.col.push_back(j); tp.p.push_back(val); }
-                                    }
-                                    tp.start[m + 1] = (int)tp.col.size();
-                                }
+                                // Covariance model of the other sequences on their own columns; the search follows the current placement of u.
+                                const rna_struct::ConsensusRnaTemplate cm_loo = family.choose(gi).on_columns(m_to_mg, mg_to_m);
+                                tiles::Path path(Mu, Lu + 1);
+                                for (int i = 0; i < Lu; ++i) if (g_cols[gi][i] >= 0 && mg_to_m[g_cols[gi][i]] >= 0) path.add(mg_to_m[g_cols[gi][i]], i + 1);
+                                rna_struct::template_posterior(aa_q, Lu, informed[u], Q_seq_n.data(), Q_seq_f.data(), ts, cm_loo, q_pi.data(), t_near_seq, t_far_seq, path, rwork, tp);
+                                tpl_post[gi] = pairs::mix_sparse(tp.near, tp.far, tp.w_near, 1e-3f);
+                                u_m_to_mg[gi] = std::move(m_to_mg);
                             }
                         }
 
@@ -2444,6 +2237,10 @@ struct UnifiedSolver {
                     // Run witness consistency on P_cand and re-solve progressive tree + refinement
                     for (int r = 0; r < c_rounds; ++r) run_witness_consistency(K, bs, P_cand, acc, w, par);
                     P.swap(P_cand);
+#ifdef _OPENMP
+                    #pragma omp parallel for schedule(dynamic, 4) if (par)
+#endif
+                    for (int e = 0; e < E; ++e) PT[e] = transpose_pair(P[e]);      // groups are joined from either side
                     for (int u = 0; u < K; ++u) {
                         col[u].resize(bs[u].len());
                         std::iota(col[u].begin(), col[u].end(), 0);
@@ -3071,27 +2868,26 @@ struct UnifiedSolver {
             }
         }
 
-        vector<rna_struct::RnaSeqFold> placed_folds;
-        vector<vector<int>> placed_cols;
-        vector<float> placed_w;
-        vector<int> placed_u, placed_from;
-        placed_folds.reserve(n); placed_cols.reserve(n); placed_w.reserve(n);
-        placed_u.reserve(n); placed_from.reserve(n);
+        vector<rna_struct::RnaSeqFold> placed_folds(n);
+        vector<rna_struct::FamilyMember> members;
+        vector<int> member_of;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(dynamic, 8) if (par)
+#endif
+        for (int u = 0; u < n; ++u) placed_folds[u] = rna_struct::slice_rna_fold(rna_folds[segs[u].u], segs[u].from, segs[u].to);
         for (int u = 0; u < n; ++u) {
             bool any_p = false;
             for (int c : place[u]) if (c >= 0 && c < M) { any_p = true; break; }
             if (!any_p) continue;
-            placed_folds.push_back(rna_struct::slice_rna_fold(rna_folds[segs[u].u], segs[u].from, segs[u].to));
-            placed_cols.push_back(place[u]);
             const int k = medoid_of[u];
-            placed_w.push_back((float)(core_w[k] / std::max(1.0, cell_sz[k])));
-            placed_u.push_back(segs[u].u);
-            placed_from.push_back(segs[u].from);
+            members.push_back({aa_flat + offsets[segs[u].u] + segs[u].from, segs[u].len(), &placed_folds[u], place[u].data(), (double)(float)(core_w[k] / std::max(1.0, cell_sz[k]))});
+            member_of.push_back(u);
         }
-        rna_struct::ConsensusRnaTemplate rna_cm_all;
-        rna_cm_all.build((int)placed_folds.size(), M, placed_folds, placed_cols, placed_w, aa_flat, offsets, placed_u, placed_from);
-        bool any_cm_bp = false;
-        for (int m = 0; m < M; ++m) if (rna_cm_all.best_partner[m] >= 0) { any_cm_bp = true; break; }
+        {
+            auto informed = rna_struct::fold_with_family(rna_struct::FamilyPairs(members, M), par);
+            for (size_t i = 0; i < member_of.size(); ++i) placed_folds[member_of[i]] = std::move(informed[i]);
+        }
+        const rna_struct::ConsensusRnaTemplate rna_cm_all = rna_struct::FamilyPairs(std::move(members), M).choose(-1);
 
         const double o1 = std::clamp((double)fitted_prm.delta1, 1e-5, 0.24);
         const double o2 = std::clamp((double)fitted_prm.delta2, 1e-6, 0.12);
@@ -3132,11 +2928,11 @@ struct UnifiedSolver {
         #pragma omp parallel if (par)
 #endif
         {
-            pairs::Work pwork;
+            rna_struct::AlignWork rwork;
+            rna_struct::TemplatePosterior tp;
             pairs::FenwickMax fw;
-            pairs::Sparse sp0, sp1;
-            vector<double> v(K), occ(M), cm0, cm1;
-            vector<float> Q_seq_n, Q_seq_f, E_cm;
+            vector<double> v(K), occ(M);
+            vector<float> Q_seq_n, Q_seq_f;
             vector<pairs::SparseEntry> ama_entries, sub_ents;
             vector<array<int, 2>> path, sub_path;
 
@@ -3146,7 +2942,7 @@ struct UnifiedSolver {
             for (int seg_id = 0; seg_id < n; ++seg_id) {
                 const Seg& a = segs[seg_id];
                 const int L = a.len();
-                if (L <= 0 || (int64_t)M * (int64_t)L > 4000000LL) continue;
+                if (L <= 0) continue;
 
                 const int64_t ga0 = offsets[a.u] + a.from;
                 const uint8_t* aa_q = aa_flat + ga0;
@@ -3207,124 +3003,12 @@ struct UnifiedSolver {
                     }
                 }
 
-                auto run_lut = [&](const float* E_lut, pairs::Sparse& sp_o, vector<double>& cm_o) {
-                    auto eval_s = [&](int c0, int c1, float* buf, size_t wide) {
-                        for (int c = c0; c < c1; ++c) {
-                            const float* lr = E_lut + (size_t)c * A_dim;
-                            float* dst = buf + (size_t)(c - c0) * wide;
-                            dst[0] = 0.0f;
-                            for (int j = 0; j < L; ++j) dst[j + 1] = (aa_q[j] < 4) ? lr[aa_q[j]] : 1.0f;
-                            if (wide > (size_t)L + 1) std::memset(dst + L + 1, 0, (wide - L - 1) * sizeof(float));
-                        }
-                    };
-                    pairs::sum_template(M, L, eval_s, ts_global, 1e-3f, sp_o, cm_o, pwork);
-                };
-                run_lut(Q_seq_n.data(), sp0, cm0);
-                run_lut(Q_seq_f.data(), sp1, cm1);
-
-                if (any_cm_bp) {
-                    rna_struct::RnaHelixCTMC hctmc;
-                    hctmc.init(q_pi, t_near_seq, t_far_seq);
-                    const auto fq = rna_struct::slice_rna_fold(rna_folds[a.u], a.from, a.to);
-                    const double inv_L = 1.0 / (double)std::max(1, L);
-                    const double df1 = std::clamp(sp0.log_z - sp1.log_z, -16.0, 16.0);
-                    const float w0_1 = (float)(1.0 / (1.0 + std::exp(-df1))), w1_1 = 1.0f - w0_1;
-                    vector<int> p1_off(M + 1, 0), p1_col;
-                    vector<float> p1_val;
-                    p1_col.reserve(sp0.col.size() + sp1.col.size());
-                    p1_val.reserve(sp0.col.size() + sp1.col.size());
-                    for (int m = 0; m < M; ++m) {
-                        int a0 = sp0.start[m], b0_e = sp0.start[m + 1], a1 = sp1.start[m], b1_e = sp1.start[m + 1];
-                        while (a0 < b0_e || a1 < b1_e) {
-                            int j = 0; float val = 0.0f;
-                            if (a0 < b0_e && (a1 >= b1_e || sp0.col[a0] < sp1.col[a1])) { j = sp0.col[a0]; val = w0_1 * sp0.p[a0++]; }
-                            else if (a1 < b1_e && (a0 >= b0_e || sp1.col[a1] < sp0.col[a0])) { j = sp1.col[a1]; val = w1_1 * sp1.p[a1++]; }
-                            else { j = sp0.col[a0]; val = w0_1 * sp0.p[a0++] + w1_1 * sp1.p[a1++]; }
-                            if (val >= 1e-3f) { p1_col.push_back(j); p1_val.push_back(val); }
-                        }
-                        p1_off[m + 1] = (int)p1_col.size();
-                    }
-
-                    const size_t wide_cm = ((size_t)L + 15) / 16 * 16;
-                    E_cm.resize((size_t)M * wide_cm);
-                    auto run_cm = [&](int ti, const float* E_lut, pairs::Sparse& sp_o, vector<double>& cm_o) {
-                        for (int m = 0; m < M; ++m) {
-                            float* er = E_cm.data() + (size_t)m * wide_cm;
-                            const float* lr = E_lut + (size_t)m * A_dim;
-                            const int mp = rna_cm_all.best_partner[m];
-                            if (mp < 0) {
-                                for (int j = 0; j < L; ++j) er[j] = (aa_q[j] < 4) ? lr[aa_q[j]] : 1.0f;
-                            } else {
-                                const float pc = 0.5f * rna_cm_all.best_weight[m];
-                                const bool open_5 = (mp > m);
-                                const double mu_sp = (double)rna_cm_all.mean_span[m];
-                                const double tau_sp = std::max(1.0, (double)rna_cm_all.tau_span[m]);
-                                const double mu_pp = (double)rna_cm_all.mean_ppos[m];
-                                const double tau_pp = std::max(1e-3, tau_sp * inv_L);
-                                const float* df16 = rna_cm_all.dinuc_freq.data() + (size_t)m * 16;
-                                float full_odds[16];
-                                for (int cd = 0; cd < 16; ++cd) {
-                                    double so = 0.0;
-                                    for (int ab = 0; ab < 16; ++ab) so += (double)df16[ab] * (double)hctmc.M_pair[ti][ab * 16 + cd];
-                                    full_odds[cd] = (float)std::max(1e-8, so);
-                                }
-                                const int s0 = p1_off[mp], s1 = p1_off[mp + 1];
-                                for (int j = 0; j < L; ++j) {
-                                    const uint8_t cb = aa_q[j];
-                                    const float e_unp = (cb < 4) ? lr[cb] : 1.0f;
-                                    if (cb >= 4) { er[j] = 1.0f; continue; }
-                                    double p_seq = 0.0, r_seq = 0.0;
-                                    for (int k = s0; k < s1; ++k) {
-                                        const int jp = p1_col[k];
-                                        if (open_5 ? (jp < j + 4) : (jp > j - 4)) continue;
-                                        const uint8_t db = aa_q[jp];
-                                        if (db >= 4) continue;
-                                        p_seq += (double)p1_val[k];
-                                        r_seq += (double)p1_val[k] * (double)full_odds[4 * cb + db];
-                                    }
-                                    double p_rem = std::max(0.0, 1.0 - p_seq);
-                                    double p_fld = 0.0, r_fld = 0.0;
-                                    if (p_rem > 1e-4 && !fq.arcs.empty()) {
-                                        for (int aq = fq.arc_off[j]; aq < fq.arc_off[j + 1]; ++aq) {
-                                            const int jp = fq.arcs[aq].partner;
-                                            if (open_5 ? (jp < j + 4) : (jp > j - 4)) continue;
-                                            const uint8_t db = aa_q[jp];
-                                            if (db >= 4) continue;
-                                            const double g_geom = std::exp(
-                                                -std::fabs((double)std::abs(jp - j) - mu_sp) / tau_sp
-                                                -std::fabs((double)jp * inv_L - mu_pp) / tau_pp
-                                            );
-                                            const double wf = (double)fq.arcs[aq].p * g_geom;
-                                            p_fld += wf;
-                                            r_fld += wf * (double)full_odds[4 * cb + db];
-                                        }
-                                        if (p_fld > p_rem) {
-                                            const double sc = p_rem / p_fld;
-                                            p_fld = p_rem; r_fld *= sc;
-                                        }
-                                    }
-                                    const double p_del = std::max(0.0, 1.0 - p_seq - p_fld);
-                                    const double r_tot = std::max(1e-6, p_del * (double)e_unp + r_seq + r_fld);
-                                    er[j] = (float)(std::pow((double)std::max(1e-6f, e_unp), 1.0 - (double)pc) * std::pow(r_tot, (double)pc));
-                                }
-                            }
-                        }
-                        auto eval_s = [&](int c0, int c1, float* buf, size_t wide) {
-                            for (int c = c0; c < c1; ++c) {
-                                float* dst = buf + (size_t)(c - c0) * wide;
-                                dst[0] = 0.0f;
-                                std::memcpy(dst + 1, E_cm.data() + (size_t)c * wide_cm, (size_t)L * sizeof(float));
-                                if (wide > (size_t)L + 1) std::memset(dst + L + 1, 0, (wide - L - 1) * sizeof(float));
-                            }
-                        };
-                        pairs::sum_template(M, L, eval_s, ts_global, 1e-3f, sp_o, cm_o, pwork);
-                    };
-                    run_cm(0, Q_seq_n.data(), sp0, cm0);
-                    run_cm(1, Q_seq_f.data(), sp1, cm1);
-                }
-
-                const double diff = std::clamp(sp0.log_z - sp1.log_z, -16.0, 16.0);
-                const float w0 = (float)(1.0 / (1.0 + std::exp(-diff))), w1 = 1.0f - w0;
+                tiles::Path cur(M, L + 1);
+                for (int j = 0; j < L; ++j) if (place[seg_id][j] >= 0 && place[seg_id][j] < M) cur.add(place[seg_id][j], j + 1);
+                rna_struct::template_posterior(aa_q, L, placed_folds[seg_id], Q_seq_n.data(), Q_seq_f.data(), ts_global, rna_cm_all, q_pi, t_near_seq, t_far_seq, cur, rwork, tp);
+                const pairs::Sparse &sp0 = tp.near, &sp1 = tp.far;
+                const vector<double> &cm0 = tp.near_mass, &cm1 = tp.far_mass;
+                const float w0 = tp.w_near, w1 = 1.0f - w0;
                 vector<float> p_ins(L);
                 for (int j = 0; j < L; ++j) p_ins[j] = (float)std::max(0.0, 1.0 - ((double)w0 * cm0[j] + (double)w1 * cm1[j]));
 
@@ -3409,7 +3093,7 @@ struct UnifiedSolver {
             if (s.len() > max_l) max_l = s.len();
             if (s.len() >= 2) ++n_ge2;
         }
-        if (max_l <= 1 || n_ge2 < 2 || depth >= 8) {
+        if (max_l <= 1 || n_ge2 < 2 || depth >= 64) {
             return flush_pack_segments(segs);
         }
 

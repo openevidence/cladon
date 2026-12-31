@@ -10,7 +10,9 @@ from pathlib import Path
 
 
 def _macos_omp_flags() -> list[str]:
-    for prefix in ("/opt/homebrew/opt/libomp", "/usr/local/opt/libomp"):
+    for prefix in (os.environ.get("LIBOMP_PREFIX", ""), "/opt/homebrew/opt/libomp", "/usr/local/opt/libomp"):
+        if not prefix:
+            continue
         inc = Path(prefix) / "include"
         lib = Path(prefix) / "lib"
         if (inc / "omp.h").exists() and lib.exists():
@@ -38,9 +40,22 @@ def _find_cxx() -> str:
     return cxx
 
 
-def tree_library() -> Path:
-    """Keep a locally compiled GPU tree companion from outliving its source or fatbin version."""
-    pkg_root = Path(__file__).resolve().parent
+def _cache_dir() -> Path:
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    base = Path(xdg) if xdg else (Path.home() / ".cache")
+    return base / "cladon"
+
+
+def _writable_output_dir(native_root: Path) -> Path:
+    """Use package _native/ when writable; fall back cleanly to $XDG_CACHE_HOME/cladon/ on 0555 HPC installs."""
+    if os.access(native_root, os.W_OK):
+        return native_root
+    cd = _cache_dir()
+    cd.mkdir(parents=True, exist_ok=True)
+    return cd
+
+
+def _native_source_digest(pkg_root: Path) -> str:
     root = pkg_root / "_native"
     digest = hashlib.sha256()
     for src in sorted(root.iterdir()):
@@ -51,7 +66,29 @@ def tree_library() -> Path:
     if fb.is_file():
         digest.update(b"cladon_phylo_cuda.fatbin")
         digest.update(hashlib.sha256(fb.read_bytes()).digest())
-    return root / f"libcladon_tree_{digest.hexdigest()[:16]}.so"
+    return digest.hexdigest()[:16]
+
+
+def tree_library() -> Path:
+    """Locate or place the GPU tree companion library (pkg _native/ if present or writable, else $XDG_CACHE_HOME/cladon/)."""
+    pkg_root = Path(__file__).resolve().parent
+    root = pkg_root / "_native"
+    name = f"libcladon_tree_{_native_source_digest(pkg_root)}.so"
+    pkg_so = root / name
+    if pkg_so.is_file():
+        return pkg_so
+    cache_so = _cache_dir() / name
+    if cache_so.is_file():
+        return cache_so
+    return _writable_output_dir(root) / name
+
+
+def cached_native_library() -> Path | None:
+    """Return cached user-compiled libcladon_native if present under $XDG_CACHE_HOME/cladon/."""
+    pkg_root = Path(__file__).resolve().parent
+    ext = ".dylib" if platform.system() == "Darwin" else ".so"
+    p = _cache_dir() / f"libcladon_native_{_native_source_digest(pkg_root)}{ext}"
+    return p if p.is_file() else None
 
 
 def build_cuda_tree(portable: bool = False, verbose: bool = True) -> str:
@@ -63,8 +100,10 @@ def build_cuda_tree(portable: bool = False, verbose: bool = True) -> str:
     """
     if platform.system() != "Linux":
         raise RuntimeError("The CUDA tree library requires Linux.")
-    out = tree_library()
     pkg_root = Path(__file__).resolve().parent
+    src_root = pkg_root / "_native"
+    out = _writable_output_dir(src_root) / f"libcladon_tree_{_native_source_digest(pkg_root)}.so"
+    out.parent.mkdir(parents=True, exist_ok=True)
     fb = pkg_root / "data" / "cladon_phylo_cuda.fatbin"
     cxx = _find_cxx()
 
@@ -72,15 +111,15 @@ def build_cuda_tree(portable: bool = False, verbose: bool = True) -> str:
         lib = Path(tmp) / out.name
         if fb.is_file():
             flags = [
-                "-O3", "-std=c++20", "-ffp-contract=off", "-shared", "-fPIC", "-Wl,-Bsymbolic", "-fopenmp",
-                "-DCLADON_CUDA", f"-I{out.parent}",
+                "-O3", "-std=c++20", "-ffp-contract=off", "-shared", "-fPIC", "-Wl,-Bsymbolic", "-Wl,-s", "-fopenmp",
+                "-DCLADON_CUDA", f"-I{src_root}",
             ]
             if platform.machine().lower() in ("x86_64", "amd64"):
                 flags.append("-march=x86-64" if portable else "-march=native")
             cmd = [
                 cxx, *flags,
-                str(out.parent / "cladon_native.cpp"),
-                str(out.parent / "cladon_phylo_cuda_driver.cpp"),
+                str(src_root / "cladon_native.cpp"),
+                str(src_root / "cladon_phylo_cuda_driver.cpp"),
                 "-ldl", "-o", str(lib),
             ]
             if verbose:
@@ -91,15 +130,15 @@ def build_cuda_tree(portable: bool = False, verbose: bool = True) -> str:
         else:
             nvcc = shutil.which("nvcc")
             if not nvcc:
-                raise RuntimeError("Install the CUDA toolkit or ship cladon_phylo_cuda.fatbin to build the CUDA tree library.")
+                raise RuntimeError("The source distribution leaves out the compiled GPU code: install the Linux wheel, or the CUDA toolkit (nvcc) to build it here.")
             host = Path(tmp) / "tree.o"
             commands = [
                 [cxx, "-O3", "-std=c++20", "-fPIC", "-fopenmp", "-ffp-contract=off",
-                 "-DCLADON_CUDA", "-c", str(out.parent / "cladon_native.cpp"), "-o", str(host)],
+                 "-DCLADON_CUDA", "-c", str(src_root / "cladon_native.cpp"), "-o", str(host)],
                 [nvcc, "-ccbin", cxx, "-O3", "-std=c++20", "-arch=native", "--shared", "--cudart=static",
                  "--fmad=false", "--ftz=false", "--prec-div=true", "--prec-sqrt=true",
                  "-Xcompiler=-fPIC,-fopenmp,-ffp-contract=off", "-Xlinker=-Bsymbolic",
-                 str(out.parent / "cladon_cuda.cu"), str(host), "-ldl", "-o", str(lib)],
+                 str(src_root / "cladon_cuda.cu"), str(host), "-ldl", "-o", str(lib)],
             ]
             for cmd in commands:
                 if verbose:
@@ -117,11 +156,18 @@ def build_cuda_tree(portable: bool = False, verbose: bool = True) -> str:
 
 
 def build_native(portable: bool = False, verbose: bool = True) -> str:
-    pkg_dir = os.path.dirname(__file__)
-    native_dir = os.path.join(pkg_dir, "_native")
-    src = os.path.join(native_dir, "cladon_native.cpp")
+    pkg_root = Path(__file__).resolve().parent
+    native_root = pkg_root / "_native"
+    native_dir = str(native_root)
+    src = str(native_root / "cladon_native.cpp")
     ext = ".dylib" if platform.system() == "Darwin" else ".so"
-    out = os.path.join(native_dir, f"libcladon_native{ext}")
+    out_dir = _writable_output_dir(native_root)
+    if out_dir == native_root:
+        out = str(native_root / f"libcladon_native{ext}")
+    else:
+        out = str(out_dir / f"libcladon_native_{_native_source_digest(pkg_root)}{ext}")
+    if not os.access(out_dir, os.W_OK):
+        raise RuntimeError(f"Cannot write to {out_dir}; set XDG_CACHE_HOME to a writable folder.")
     cxx = _find_cxx()
 
     flags = ["-O3", "-std=c++20", "-ffp-contract=off", "-shared", "-fPIC", f"-I{native_dir}"]
@@ -129,26 +175,25 @@ def build_native(portable: bool = False, verbose: bool = True) -> str:
         flags.append("-march=native")
     if platform.system() == "Darwin":
         omp = _macos_omp_flags()
-        if omp:
-            cmd = [cxx, *flags, *omp, src, "-o", out]
+        attempts = [[*flags, *omp, src]] if omp else []
+        attempts.append([*flags, src])
+    else:
+        attempts = [[*flags, "-Wl,-s", "-fopenmp", src, "-ldl"]]
+    # A library that is in use, or a build that is interrupted, never meets a half-written file.
+    with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
+        lib = Path(tmp) / Path(out).name
+        for args in attempts:
+            cmd = [cxx, *args, "-o", str(lib)]
             if verbose:
-                print("Building CLADON native C++20/OpenMP library:", " ".join(cmd))
+                print("Building CLADON native C++20 library:", " ".join(cmd))
             r = subprocess.run(cmd, capture_output=True, text=True)
             if r.returncode == 0:
-                if verbose:
-                    print(f"Built {out} ({os.path.getsize(out) / 1024:.1f} KiB)")
-                return out
-        cmd = [cxx, *flags, src, "-o", out]
-    else:
-        cmd = [cxx, *flags, "-fopenmp", src, "-ldl", "-o", out]
-    if verbose:
-        print("Building CLADON native C++20 library:", " ".join(cmd))
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    if r.returncode != 0:
-        raise RuntimeError(f"Native C++20 build failed:\n{r.stderr}")
+                break
+        else:
+            raise RuntimeError(f"Native C++20 build failed:\n{r.stderr}")
+        os.replace(lib, out)
     if verbose:
         print(f"Built {out} ({os.path.getsize(out) / 1024:.1f} KiB)")
-
     return out
 
 

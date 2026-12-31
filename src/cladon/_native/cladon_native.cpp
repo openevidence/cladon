@@ -1,11 +1,18 @@
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/stat.h>
+#endif
 #include <chrono>
-#include "cladon_encoder.hpp"
-#include "cladon_msa_core.hpp"
 #include "cladon_phylo_core.hpp"
 #include "cladon_tree_search.hpp"
+#include "cladon_multichannel_pathml.hpp"
+// The GPU library (CLADON_CUDA) holds the trees only; alignment and the encoders are in the main one.
+#ifndef CLADON_CUDA
+#include "cladon_encoder.hpp"
+#include "cladon_msa_core.hpp"
 #include "cladon_unified_msa.hpp"
 #include "cladon_esm35_cpu.hpp"
 #include "cladon_esm35_cuda_host.hpp"
+#endif
 #include <atomic>
 #include <mutex>
 #include <memory>
@@ -13,23 +20,6 @@
 #include <functional>
 
 using namespace cladon;
-
-static std::mutex g_enc_mtx;
-static CladonHybridEncoder g_encoder;
-static std::string g_loaded_path;
-
-static thread_local std::string g_ret_str;
-
-struct LastMSAResult {
-    int N = 0;
-    int M = 0;
-    std::vector<int32_t> aln_pos;
-    std::vector<float> col_gamma;
-    float em_delta1 = 0, em_eps1 = 0, em_delta2 = 0, em_eps2 = 0;
-    float mean_beta_ka = 1.0f;
-    float rejected_rearr_frac = 0.0f;
-};
-static thread_local LastMSAResult g_last_msa;
 
 struct LastPhyloResult {
     std::string newick;
@@ -47,6 +37,25 @@ struct LastPhyloResult {
 };
 static thread_local LastPhyloResult g_last_phylo;
 
+static thread_local std::string g_ret_str;
+
+#ifndef CLADON_CUDA
+static std::mutex g_enc_mtx;
+static CladonHybridEncoder g_encoder;
+static std::string g_loaded_path;
+
+struct LastMSAResult {
+    int N = 0;
+    int M = 0;
+    std::vector<int32_t> aln_pos;
+    std::vector<float> col_gamma;
+    cladon::rna_struct::ConsensusStructure structure; // RNA only
+    float em_delta1 = 0, em_eps1 = 0, em_delta2 = 0, em_eps2 = 0;
+    float mean_beta_ka = 1.0f;
+    float rejected_rearr_frac = 0.0f;
+};
+static thread_local LastMSAResult g_last_msa;
+
 static void compute_M_ratio(const CTMCEigen& ctmc, double t, std::vector<float>& M_out) {
     int S = ctmc.S;
     std::vector<double> P((size_t)S * S);
@@ -59,8 +68,11 @@ static void compute_M_ratio(const CTMCEigen& ctmc, double t, std::vector<float>&
     }
 }
 
+#endif
+
 extern "C" {
 
+#ifndef CLADON_CUDA
 int cladon_load_encoder(const char* path) {
     std::lock_guard<std::mutex> lk(g_enc_mtx);
     std::string p(path);
@@ -562,10 +574,11 @@ int cladon_score_forward_block_null(
         return (double)scorers[idx].eval(cmap.data(), seam.data());
     };
 
-    // When K == 1, |S_6^1| = 720 <= 1000 so enumerate the entire finite group S_6 exhaustively (R = 719, zero MC noise);
-    // for K >= 2, |S_6^K| >= 518,400 so sample 999 non-identity tuples from the product lattice R = clamp(199 / K, 15, 199).
-    const int R = (n_valid == 1) ? 719 : std::clamp(199 / n_valid, 15, 199);
-    std::vector<std::vector<double>> tbl(n_pairs, std::vector<double>(R + 1, 0.0));
+    // About 200 alignments in all, whatever the number of pairs; several pairs are compared with 999 combinations of their orders. One pair has
+    // only 719 other orders of its six blocks. It is compared with 199 of them, and with the rest where those leave the call open (see below).
+    constexpr int FIRST = 199, ALL = 719;
+    int R = std::clamp(FIRST / n_valid, 15, FIRST);
+    std::vector<std::vector<double>> tbl(n_pairs, std::vector<double>((n_valid == 1 ? ALL : R) + 1, 0.0));
 
     // Precompute deterministic per-pair permutation schedule and flatten across all (idx, slot) tasks
     // so OpenMP scales linearly across all CPU cores even at K == 1 (0-ULP 1t == 4t == 8t parity!).
@@ -584,13 +597,44 @@ int cladon_score_forward_block_null(
             tasks.push_back({idx, r + 1, perm_ids[r]});
         }
     }
-    const int n_tasks = (int)tasks.size();
+    auto evaluate = [&] {
+        const int n_tasks = (int)tasks.size();
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(dynamic, 1)
+        #pragma omp parallel for schedule(dynamic, 1)
 #endif
-    for (int t = 0; t < n_tasks; ++t) {
-        const auto& tk = tasks[t];
-        tbl[tk.idx][tk.slot] = eval_pair_perm(tk.idx, all_s6[tk.perm_id]);
+        for (int t = 0; t < n_tasks; ++t) {
+            const auto& tk = tasks[t];
+            tbl[tk.idx][tk.slot] = eval_pair_perm(tk.idx, all_s6[tk.perm_id]);
+        }
+    };
+    evaluate();
+    // One pair, in two stages. If none of the first orders does as well as the real one, p is 1/200, the least there is. If e of all orders do,
+    // p is the chance, for unrelated sequences, of that first outcome or of at most e here:
+    //     p(e) = 1/200 + sum over j = 1..e of (1 - w(j)) / 720,    w(j): chance that all of j orders are missing among the first,
+    // which reaches one percent, the level of the call, at some e. With that many among the first orders already, the rest cannot change the
+    // call and are left out; p is then their share. Each value is reached by chance with at most that probability.
+    double single_p = 1.0;
+    if (n_valid == 1) {
+        const int idx = tasks[0].idx;
+        auto as_good = [&](int from, int to) {
+            int n = 0;
+            for (int r = from; r <= to; ++r) n += tbl[idx][r] >= tbl[idx][0] - 1e-9;
+            return n;
+        };
+        auto p_all = [](int e) {
+            double p = 1.0 / (FIRST + 1), w = 1.0;
+            for (int j = 1; j <= e; ++j) { w *= std::max(0.0, (double)(ALL - FIRST - j + 1) / (ALL - j + 1)); p += (1.0 - w) / (ALL + 1); }
+            return p;
+        };
+        const int first = as_good(1, FIRST);
+        if (first == 0 || p_all(first) >= 0.01) single_p = (double)(1 + first) / (FIRST + 1);
+        else {
+            tasks.clear();
+            for (int r = FIRST; r < ALL; ++r) tasks.push_back({idx, r + 1, perm_ids[r]});
+            evaluate();
+            R = ALL;
+            single_p = p_all(as_good(1, ALL));
+        }
     }
     for (int idx = 0; idx < n_pairs; ++idx) {
         if (!valid_p[idx]) continue;
@@ -604,10 +648,8 @@ int cladon_score_forward_block_null(
 
     // Sequential accumulation in exact pair index order 0..n_pairs-1 (bit-exact across any OpenMP thread count!).
     double s_obs = 0.0, mu = 0.0, var = 0.0;
-    int first_valid = -1;
     for (int idx = 0; idx < n_pairs; ++idx) {
         if (!valid_p[idx]) continue;
-        if (first_valid < 0) first_valid = idx;
         s_obs += tbl[idx][0];
         double m = 0.0;
         for (int r = 1; r <= R; ++r) m += tbl[idx][r];
@@ -619,13 +661,12 @@ int cladon_score_forward_block_null(
         var += v;
     }
 
-    const int N_MC = (n_valid == 1) ? R : 999;
-    int exceed = 0;
-    for (int g = 0; g < N_MC; ++g) {
-        double sg = 0.0;
-        if (n_valid == 1) {
-            sg = tbl[first_valid][g + 1];
-        } else {
+    double p_val = single_p;
+    if (n_valid > 1) {
+        constexpr int N_MC = 999;
+        int exceed = 0;
+        for (int g = 0; g < N_MC; ++g) {
+            double sg = 0.0;
             // Draw uniformly from {0..R}^n_valid \ {(0,...,0)} (exact finite-group null excluding identity tuple!)
             for (uint64_t attempt = 0; ; ++attempt) {
                 sg = 0.0;
@@ -639,11 +680,10 @@ int cladon_score_forward_block_null(
                 }
                 if (!all_zero) break;
             }
+            if (sg >= s_obs - 1e-9) exceed++;
         }
-        if (sg >= s_obs - 1e-9) exceed++;
+        p_val = (double)(1 + exceed) / (double)(1 + N_MC);
     }
-
-    const double p_val = (double)(1 + exceed) / (double)(1 + N_MC);
     const double sd = std::sqrt(std::max(0.0, var));
     const double z_val = (sd < 1e-6)
         ? ((std::fabs(s_obs - mu) < 1e-4) ? 0.0 : ((s_obs > mu) ? 100.0 : -100.0))
@@ -713,6 +753,7 @@ int cladon_run_unified_msa(
         g_last_msa.M = 0;
         g_last_msa.aln_pos.clear();
         g_last_msa.col_gamma.clear();
+        g_last_msa.structure = {};
         // Run unified recursive solver; collect col_gamma in g_last_msa.col_gamma
         cladon::unified_msa::SubResult R;
         float st6[6] = {0};
@@ -738,6 +779,7 @@ int cladon_run_unified_msa(
         g_last_msa.N = N;
         g_last_msa.M = R.M;
         g_last_msa.col_gamma = std::move(R.gamma);
+        if (!solver.rna_folds.empty()) g_last_msa.structure = cladon::rna_struct::consensus_structure(N, offsets, aa_flat, out_col, R.M, solver.rna_folds);
         st6[0] = solver.fitted_prm.delta1;
         st6[1] = solver.fitted_prm.eps1;
         st6[2] = solver.fitted_prm.delta2;
@@ -759,59 +801,576 @@ int cladon_msa_copy_gamma(float* out_col_gamma, int max_M) {
     return 0;
 }
 
-// Index distinct alignment columns and integer multiplicities (preserving separate gap & ambiguity codes 0..21).
-int cladon_column_classes(int n, int m, const uint8_t* raw, int* index, int* counts) {
-    if (n <= 0 || m <= 0 || !raw || !index || !counts) return -1;
+// Consensus base pairs of the last RNA alignment of this thread: partner column (-1 if unpaired) and pair probability per column. Returns the
+// number of columns written, 0 when the last alignment has no structure (not RNA, or nothing homologous to compare).
+int cladon_msa_copy_structure(int32_t* out_partner, float* out_prob, int max_M) {
+    const auto& s = g_last_msa.structure;
+    const int n = std::min((int)s.partner.size(), std::max(0, max_M));
+    if (!out_partner || !out_prob) return 0;
+    std::copy(s.partner.begin(), s.partner.begin() + n, out_partner);
+    std::copy(s.prob.begin(), s.prob.begin() + n, out_prob);
+    return n;
+}
+
+// Consensus base pairs of any given RNA alignment; col[offsets[u] + i] is the column of residue i of sequence u.
+int cladon_rna_consensus_structure(int N, const int64_t* offsets, const uint8_t* aa_flat, const int32_t* col, int M, int32_t* out_partner, float* out_prob) {
+    if (N <= 0 || M <= 0 || !offsets || !aa_flat || !col || !out_partner || !out_prob) return -1;
+    for (int64_t g = offsets[0]; g < offsets[N]; ++g) if (col[g] < 0 || col[g] >= M) return -1;
     try {
-        return cladon::pathml::column_classes<21>(n, m, raw, index, counts);
+        const auto s = cladon::rna_struct::consensus_structure(N, offsets, aa_flat, col, M, {});
+        std::copy(s.partner.begin(), s.partner.end(), out_partner);
+        std::copy(s.prob.begin(), s.prob.end(), out_prob);
+        return M;
     } catch (const std::exception&) {
         return -1;
     }
 }
-// Maximum-likelihood tree with branch supports. Nucleotide and protein alignments of every size take the same search
-// (cladon_tree_search.hpp); the optional indel channel and the optional structure-aware 20-class mixture use the engine of
-// cladon_phylo_core.hpp, which starts from distance trees.
-int cladon_infer_tree(
-    int N, int M, int S_dim,
-    const uint8_t* aln,
-    const double* col_gamma,
-    const int* col_struct_cls,
-    const double* dist_init,      // [N * N], for N = 2 and the optional models
-    int n_cand_models,            // >= 1; the best is chosen by BIC
-    const int* cand_extra_params, // [n_cand_models] extra free params for BIC (0 for LG/WAG/JTT/Q.pfam, 19 for +F)
-    const double* cand_pi,        // [n_cand_models * S_dim]
-    const double* cand_ev,        // [n_cand_models * S_dim]
-    const double* cand_U,         // [n_cand_models * S_dim * S_dim]
-    const double* cand_Uinv,      // [n_cand_models * S_dim * S_dim]
-    const double* c20_pi, const double* c20_ev, const double* c20_U, const double* c20_Uinv,
-    const char* const* taxon_names,
-    int use_indel_model,
-    int use_c20_model,
-    int collapse_polytomies,
-    double min_support_collapse
-) {
-    g_last_phylo = LastPhyloResult{};
-    std::vector<std::string> names(N);
-    for (int i = 0; i < N; ++i) names[i] = taxon_names[i];
+#endif
 
-    if (N <= 2) {
-        UnrootedTree T;
-        T.init_star_or_empty(N);
-        if (N == 2) {
-            T.edges.push_back({0, 1, dist_init ? std::max(1e-5, dist_init[1]) : 0.1, 1.0});
-            T.rebuild_adj();
+// Index distinct alignment columns and integer multiplicities (preserving separate gap & ambiguity codes 0..21).
+int cladon_set_num_threads(int n) {
+#ifdef _OPENMP
+    if (n > 0) omp_set_num_threads(n);
+    return omp_get_max_threads();
+#else
+    (void)n;
+    return 1;
+#endif
+}
+
+// Alphabet of sequences with these letter counts (A..Z, any case): 0 DNA, 1 RNA, 2 protein. X says nothing and is left out.
+//
+// The evidence for two ways of writing the letters is compared, on a sample of at most 200 of them, so that the answer depends on the
+// composition and not on how much of it there is.
+//   Nucleotides: bases with a uniform Dirichlet prior, one unit each. A letter for several bases stands for as many independent draws that
+//   came out different, so it counts as one draw of each of its bases, and no kind can be more frequent than the chance that draws
+//   differ. Letters are bases (weight 4), transitions, transversions, triplets or N (a sixteenth each); others are errors.
+//   Protein: the twenty amino acids with a Dirichlet prior of a quarter of a unit each on average, centred on the frequencies of LG.
+int cladon_detect_alphabet(const int64_t* letters) {
+    static constexpr double LG[26] = {
+        0.079066, 0.0, 0.012937, 0.053052, 0.071586, 0.042302, 0.057337, 0.022355, 0.062157, 0.0,
+        0.064600, 0.099081, 0.022951, 0.041977, 0.0, 0.044040, 0.040767, 0.055941, 0.061197, 0.053287,
+        0.0, 0.069147, 0.012066, 0.0, 0.034155, 0.0
+    };
+    double total = 0.0;
+    for (int k = 0; k < 26; ++k) if (k != 'X' - 'A') total += (double)letters[k];
+    if (!(total > 0.0)) return 2;
+    const double share = std::min(1.0, 200.0 / total);
+    auto n = [&](char c) { return share * (double)letters[c - 'A']; };
+    total *= share;
+    // Terms of a Dirichlet-multinomial: gain of k observations over a prior weight a; the total enters with the opposite sign.
+    auto seen = [](double k, double a) { return k > 0.0 ? std::lgamma(a + k) - std::lgamma(a) : 0.0; };
+
+    const double base[4] = {n('A'), n('C'), n('G'), n('T') + n('U')};
+    const double bases = base[0] + base[1] + base[2] + base[3];
+    double foreign = 0.0;
+    for (const char* c = "EFIJLOPQZ"; *c; ++c) foreign += n(*c);
+    const double nucleic = total - foreign;
+    struct Kind { const char* letter; int set[4]; double orders; };
+    static constexpr Kind KINDS[3] = {{"RY", {5, 10}, 2.0}, {"MSWK", {3, 6, 9, 12}, 2.0}, {"VHDB", {7, 11, 13, 14}, 6.0}};
+    double draw[4], draws = 0.0, pi[4];
+    std::copy(base, base + 4, draw);
+    for (const Kind& kind : KINDS)
+        for (int i = 0; kind.letter[i]; ++i)
+            for (int b = 0; b < 4; ++b) if ((kind.set[i] >> b) & 1) draw[b] += n(kind.letter[i]);
+    for (double k : draw) draws += k;
+    for (int b = 0; b < 4; ++b) pi[b] = (draw[b] + 1.0) / (draws + 4.0);
+    double as_bases = seen(bases, 4.0) + seen(n('N'), 0.0625) + seen(foreign, 0.01) - seen(total, 4.26) - foreign * std::log(9.0) - seen(draws, 4.0);
+    for (double k : draw) as_bases += seen(k, 1.0);
+    for (const Kind& kind : KINDS) {
+        double count = 0.0, chance = 0.0;
+        for (int i = 0; kind.letter[i]; ++i) {
+            double p = kind.orders;
+            for (int b = 0; b < 4; ++b) if ((kind.set[i] >> b) & 1) p *= pi[b];
+            chance += p; count += n(kind.letter[i]);
         }
-        g_last_phylo.newick = T.to_newick(names, false, 0.0);
-        return 0;
+        if (!(count > 0.0)) continue;
+        as_bases += seen(count, 0.0625) + count * std::log(kind.orders / chance);
+        const double rate = count / nucleic, rest = nucleic - count;
+        if (rate > chance) as_bases -= count * std::log(rate / chance) + (rest > 0.0 ? rest * std::log((1.0 - rate) / (1.0 - chance)) : 0.0);
     }
 
-    const bool has_c20_req = (use_c20_model && S_dim == 20 && c20_pi && col_struct_cls);
-    PhyloMLEngine eng;
-    if (use_indel_model) eng.setup_patterns(N, M, S_dim, aln, col_gamma, nullptr, nullptr, true); // are there informative gaps?
-    if (!has_c20_req && !eng.has_aux_indel && (S_dim == 4 || S_dim == 20)) try {
-        eng = PhyloMLEngine{};
+    double residues = 0.0, as_protein = 0.0;
+    for (int k = 0; k < 26; ++k) if (LG[k] > 0.0) {
+        const double x = share * (double)letters[k];
+        residues += x;
+        as_protein += seen(x, 5.0 * LG[k]);
+    }
+    const double others = std::max(0.0, total - residues);
+    as_protein += seen(residues, 99.0) + seen(others, 0.1) - seen(total, 99.1) - seen(residues, 5.0) - others * std::log(5.0);
+    return as_bases > as_protein ? (letters['U' - 'A'] > letters['T' - 'A'] ? 1 : 0) : 2;
+}
+
+// Ultra-fast O(1)-RAM C++ binary fread FASTA scanner & matrix filler for uncompressed regular local FASTA files.
+// Returns 0 on clean equal-length FASTA (N >= 2, M > 0), -1 on unequal lengths, and -2 on fallback cases
+// (non-regular/FIFO, gzipped, non-ASCII, CR-only, interior whitespace/control bytes, pre-header text, N < 2, or non-FASTA).
+int cladon_fast_scan_fasta(const char* path, int* out_N, int* out_M, int* out_auto_alpha) {
+    if (!path || !out_N || !out_M || !out_auto_alpha) return -2;
+#if defined(__unix__) || defined(__APPLE__)
+    struct stat st_buf{};
+    if (stat(path, &st_buf) != 0 || !S_ISREG(st_buf.st_mode)) return -2;
+#endif
+    std::FILE* fp = std::fopen(path, "rb");
+    if (!fp) return -2;
+    unsigned char head[3]{};
+    const size_t nh = std::fread(head, 1, 3, fp);
+    if (nh >= 2 && head[0] == 0x1f && head[1] == 0x8b) { std::fclose(fp); return -2; }
+    const long start_off = (nh == 3 && head[0] == 0xef && head[1] == 0xbb && head[2] == 0xbf) ? 3L : 0L;
+    if (std::fseek(fp, start_off, SEEK_SET) != 0) { std::fclose(fp); return -2; }
+
+    constexpr size_t BUFSZ = 1u << 22;
+    std::vector<unsigned char> buf(BUFSZ);
+    int64_t n_seqs = 0, cur_len = 0, common_len = -1;
+    int64_t ch_cnt[26]{}; int64_t valid_chars = 0;
+    bool in_hdr = false, at_bol = true, in_seq = false, seen_trailing_ws = false, prev_cr = false;
+
+    while (const size_t nr = std::fread(buf.data(), 1, BUFSZ, fp)) {
+        const unsigned char* p = buf.data();
+        for (size_t i = 0; i < nr; ++i) {
+            const unsigned char c = p[i];
+            if (prev_cr && c != '\n') { std::fclose(fp); return -2; }
+            prev_cr = (c == '\r');
+            if (c >= 128) { std::fclose(fp); return -2; }
+            if (in_hdr) {
+                if (c == '\n') { in_hdr = false; at_bol = true; seen_trailing_ws = false; }
+                continue;
+            }
+            if (at_bol) {
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+                if (c == '>') {
+                    if (in_seq) {
+                        if (common_len < 0) common_len = cur_len;
+                        else if (cur_len != common_len) { std::fclose(fp); return -1; }
+                    }
+                    ++n_seqs;
+                    cur_len = 0;
+                    in_seq = true;
+                    in_hdr = true;
+                    at_bol = false;
+                    seen_trailing_ws = false;
+                    continue;
+                }
+                if (!in_seq) { std::fclose(fp); return -2; }
+                at_bol = false;
+                seen_trailing_ws = false;
+            }
+            if (c == '\n') { at_bol = true; seen_trailing_ws = false; continue; }
+            if (c == '\r' || c == ' ' || c == '\t') { seen_trailing_ws = true; continue; }
+            if (c < ' ' || seen_trailing_ws) { std::fclose(fp); return -2; }
+            ++cur_len;
+            const unsigned char up = (c >= 'a' && c <= 'z') ? (unsigned char)(c - 32) : c;
+            if (up >= 'A' && up <= 'Z') ++valid_chars;
+            if (up >= 'A' && up <= 'Z' && up != 'X') ++ch_cnt[up - 'A'];
+        }
+    }
+    std::fclose(fp);
+    if (prev_cr) return -2;
+    if (in_seq) {
+        if (common_len < 0) common_len = cur_len;
+        else if (cur_len != common_len) return -1;
+    }
+    if (n_seqs < 2 || common_len <= 0 || valid_chars <= 0 || n_seqs > INT32_MAX || common_len > INT32_MAX) return -2;
+    *out_N = (int)n_seqs;
+    *out_M = (int)common_len;
+    *out_auto_alpha = cladon_detect_alphabet(ch_cnt);
+    return 0;
+}
+
+int cladon_fast_fill_fasta(
+    const char* path, int N, int M, const uint8_t* lut256,
+    uint8_t* out_aln, char* names_buf, int64_t names_cap, int64_t* name_offs
+) {
+    if (!path || !lut256 || !out_aln || !names_buf || !name_offs || N < 2 || M <= 0) return -2;
+#if defined(__unix__) || defined(__APPLE__)
+    struct stat st_buf{};
+    if (stat(path, &st_buf) != 0 || !S_ISREG(st_buf.st_mode)) return -2;
+#endif
+    std::FILE* fp = std::fopen(path, "rb");
+    if (!fp) return -2;
+    unsigned char head[3]{};
+    const size_t nh = std::fread(head, 1, 3, fp);
+    const long start_off = (nh == 3 && head[0] == 0xef && head[1] == 0xbb && head[2] == 0xbf) ? 3L : 0L;
+    if (std::fseek(fp, start_off, SEEK_SET) != 0) { std::fclose(fp); return -2; }
+
+    constexpr size_t BUFSZ = 1u << 22;
+    std::vector<unsigned char> buf(BUFSZ);
+    int row = -1, col = 0;
+    int64_t nm_pos = 0;
+    bool in_hdr = false, hdr_leading_ws = false, hdr_done_id = false, at_bol = true, seen_trailing_ws = false;
+
+    while (const size_t nr = std::fread(buf.data(), 1, BUFSZ, fp)) {
+        const unsigned char* p = buf.data();
+        for (size_t i = 0; i < nr; ++i) {
+            const unsigned char c = p[i];
+            if (in_hdr) {
+                if (c == '\n') {
+                    name_offs[row + 1] = nm_pos;
+                    in_hdr = false;
+                    at_bol = true;
+                    seen_trailing_ws = false;
+                } else if (!hdr_done_id) {
+                    if (c <= ' ') {
+                        if (!hdr_leading_ws) hdr_done_id = true;
+                    } else {
+                        hdr_leading_ws = false;
+                        if (nm_pos >= names_cap) { std::fclose(fp); return -2; }
+                        names_buf[nm_pos++] = (char)c;
+                    }
+                }
+                continue;
+            }
+            if (at_bol) {
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+                if (c == '>') {
+                    if (row >= 0 && col != M) { std::fclose(fp); return -2; }
+                    ++row;
+                    if (row >= N) { std::fclose(fp); return -2; }
+                    name_offs[row] = nm_pos;
+                    col = 0;
+                    in_hdr = true;
+                    hdr_leading_ws = true;
+                    hdr_done_id = false;
+                    at_bol = false;
+                    seen_trailing_ws = false;
+                    continue;
+                }
+                if (row < 0) { std::fclose(fp); return -2; }
+                at_bol = false;
+                seen_trailing_ws = false;
+            }
+            if (c == '\n') { at_bol = true; seen_trailing_ws = false; continue; }
+            if (c == '\r' || c == ' ' || c == '\t') { seen_trailing_ws = true; continue; }
+            if (c < ' ' || seen_trailing_ws || col >= M) { std::fclose(fp); return -2; }
+            out_aln[(size_t)row * M + (size_t)(col++)] = lut256[c];
+        }
+    }
+    if (in_hdr && row >= 0 && row < N) name_offs[row + 1] = nm_pos;
+    std::fclose(fp);
+    return (row == N - 1 && col == M) ? 0 : -2;
+}
+
+// Exact zero-allocation OpenMP row-count and column-total statistics over representative columns rep_idx[0..P).
+int cladon_pattern_stats(
+    int N, int M, const uint8_t* aln,
+    int P, const int* rep_idx, const int* weights,
+    int n_codes,
+    int64_t* row_counts_out,   // [N * n_codes]
+    int32_t* col_totals4_out   // [P * 4] or nullptr
+) {
+    if (N <= 0 || M <= 0 || P <= 0 || !aln || !rep_idx || !weights || n_codes <= 0 || !row_counts_out) return -1;
+    std::memset(row_counts_out, 0, (size_t)N * n_codes * sizeof(int64_t));
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if ((size_t)N * P > 32768)
+#endif
+    for (int u = 0; u < N; ++u) {
+        const uint8_t* row = aln + (size_t)u * M;
+        int64_t* dst = row_counts_out + (size_t)u * n_codes;
+        for (int c = 0; c < P; ++c) {
+            const int st = row[rep_idx[c]];
+            if (st < n_codes) dst[st] += weights[c];
+        }
+    }
+    if (col_totals4_out) {
+        std::memset(col_totals4_out, 0, (size_t)P * 4 * sizeof(int32_t));
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if ((size_t)N * P > 65536)
+#endif
+        for (int c = 0; c < P; ++c) {
+            const int col = rep_idx[c];
+            int32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
+            for (int u = 0; u < N; ++u) {
+                const uint8_t v = aln[(size_t)u * M + col];
+                t0 += (v == 0);
+                t1 += (v == 1);
+                t2 += (v == 2);
+                t3 += (v == 3);
+            }
+            col_totals4_out[4 * c + 0] = t0;
+            col_totals4_out[4 * c + 1] = t1;
+            col_totals4_out[4 * c + 2] = t2;
+            col_totals4_out[4 * c + 3] = t3;
+        }
+    }
+    return 0;
+}
+
+// Weighted prefix-radix canonicalizer over `p_in` pre-grouped representative columns (`O(N * p_in)`),
+// supporting virtual row permutation `row_order` + optional `comp_lut` AND 16-core parallel prefix buckets!
+static int weighted_column_classes_rt(
+    int last_state,
+    int n, int m, const uint8_t* raw,
+    const int* row_order, const uint8_t* comp_lut,
+    int p_in, const int* rep_in, const int* weights_in,
+    int* out_rep, int* out_weights
+) {
+    if (p_in <= 0) return 0;
+    std::vector<int> idx(p_in), wbuf(p_in), scratch_idx(p_in), scratch_w(p_in);
+    for (int k = 0; k < p_in; ++k) { idx[k] = rep_in[k]; wbuf[k] = weights_in[k]; }
+    struct Prefix { int begin, end, row; };
+
+    auto get_row_ptr = [&](int logical_row) -> const uint8_t* {
+        const int phys = row_order ? row_order[logical_row] : logical_row;
+        return raw + (size_t)phys * (size_t)m;
+    };
+    auto eval_state = [&](const uint8_t* r, int col) -> int {
+        const uint8_t v = comp_lut ? comp_lut[r[col]] : r[col];
+        return std::min<int>(last_state, v);
+    };
+
+    // Split top 2–3 levels serially to generate up to ~125 disjoint prefix buckets in exact descending canonical order,
+    // then solve all buckets in parallel across OpenMP threads and concatenate in exact bucket order!
+    std::vector<Prefix> buckets;
+    {
+        std::vector<Prefix> init_stack{{0, p_in, 0}};
+        while (!init_stack.empty()) {
+            auto [begin, end, row] = init_stack.back();
+            init_stack.pop_back();
+            while (end - begin > 1 && row < n && (row < 3 || buckets.size() + init_stack.size() < 32)) {
+                const uint8_t* r = get_row_ptr(row);
+                int next[32]{};
+                for (int k = begin; k < end; ++k) ++next[eval_state(r, idx[k])];
+                ++row;
+                if (next[eval_state(r, idx[begin])] == end - begin) continue;
+                int pos = end;
+                for (int s = last_state; s >= 0; --s) if (next[s]) {
+                    init_stack.push_back({pos - next[s], pos, row});
+                    pos -= next[s];
+                    next[s] = pos;
+                }
+                for (int k = begin; k < end; ++k) {
+                    const int dst = next[eval_state(r, idx[k])]++;
+                    scratch_idx[dst] = idx[k];
+                    scratch_w[dst]   = wbuf[k];
+                }
+                std::copy(scratch_idx.begin() + begin, scratch_idx.begin() + end, idx.begin() + begin);
+                std::copy(scratch_w.begin() + begin, scratch_w.begin() + end, wbuf.begin() + begin);
+                end = begin;
+            }
+            if (begin < end) buckets.push_back({begin, end, row});
+        }
+    }
+
+    const int nb = (int)buckets.size();
+    std::vector<std::vector<std::pair<int, int>>> b_out(nb);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 1) if ((size_t)n * p_in >= 262144 && nb > 1)
+#endif
+    for (int bi = 0; bi < nb; ++bi) {
+        std::vector<Prefix> stack{buckets[bi]};
+        auto& loc = b_out[bi];
+        while (!stack.empty()) {
+            auto [begin, end, row] = stack.back();
+            stack.pop_back();
+            while (end - begin > 1 && row < n) {
+                const uint8_t* r = get_row_ptr(row);
+                int next[32]{};
+                for (int k = begin; k < end; ++k) ++next[eval_state(r, idx[k])];
+                ++row;
+                if (next[eval_state(r, idx[begin])] == end - begin) continue;
+                int pos = end;
+                for (int s = last_state; s >= 0; --s) if (next[s]) {
+                    stack.push_back({pos - next[s], pos, row});
+                    pos -= next[s];
+                    next[s] = pos;
+                }
+                for (int k = begin; k < end; ++k) {
+                    const int dst = next[eval_state(r, idx[k])]++;
+                    scratch_idx[dst] = idx[k];
+                    scratch_w[dst]   = wbuf[k];
+                }
+                std::copy(scratch_idx.begin() + begin, scratch_idx.begin() + end, idx.begin() + begin);
+                std::copy(scratch_w.begin() + begin, scratch_w.begin() + end, wbuf.begin() + begin);
+                end = begin;
+            }
+            if (begin < end) {
+                int64_t w_sum = 0;
+                for (int k = begin; k < end; ++k) w_sum += wbuf[k];
+                loc.emplace_back(idx[begin], (int)w_sum);
+            }
+        }
+    }
+
+    int p_out = 0;
+    for (int bi = 0; bi < nb; ++bi) {
+        for (const auto& [r_col, w_col] : b_out[bi]) {
+            out_rep[p_out] = r_col;
+            out_weights[p_out] = w_col;
+            ++p_out;
+        }
+    }
+    return p_out;
+}
+
+// Gather-Order Parallel `weighted_column_classes_rt` + Wave-Pack-BEFORE-Permute (`12x` less DRAM traffic on 1.92B DNA!):
+// 1. Evaluates canonical post-(order, rc) column_classes virtually without touching 1.92 GB `aln`.
+// 2. Compacts `[N, M]` -> `[N, dst_row_bytes]` (`160 MB` for P=4,800!) sequentially in 256-row 16-thread waves.
+// 3. Permutes rows by cycles on ONLY the tiny compacted `[N, dst_row_bytes]` matrix!
+int64_t cladon_compact_and_pack(
+    int N, int M, uint8_t* aln,
+    const int* order, int rc,
+    int S_dim, int has_iupac,
+    int P_in, const int* rep_in, const int* weights_in,
+    int* out_P, int* weights_out,
+    int pack_dna4
+) {
+    if (N <= 0 || M <= 0 || !aln || !order || P_in <= 0 || !rep_in || !weights_in || !out_P || !weights_out) return -1;
+    try {
+        std::vector<uint8_t> listed(N, 0);
+        for (int i = 0; i < N; ++i) {
+            if (order[i] < 0 || order[i] >= N || listed[order[i]]) return -1;    // not a permutation
+            listed[order[i]] = 1;
+        }
+        uint8_t comp_lut[256];
+        for (int k = 0; k < 256; ++k) comp_lut[k] = (uint8_t)k;
+        comp_lut[0] = 3; comp_lut[1] = 2; comp_lut[2] = 1; comp_lut[3] = 0;
+        comp_lut[4] = 4; comp_lut[5] = 5;
+        for (int m = 0; m < 16; ++m) {
+            const int rm = ((m & 1) << 3) | ((m & 2) << 1) | ((m & 4) >> 1) | ((m & 8) >> 3);
+            comp_lut[16 + m] = (uint8_t)(16 + rm);
+        }
+        const uint8_t* clut = rc ? comp_lut : nullptr;
+
+        // 1. Canonical O(N * P_in) weighted_column_classes reading `aln[order[row] * M]` virtually (0 bytes of 1.92GB moved!)
+        std::vector<int> rep_idx(P_in);
+        const int last_st = (S_dim == 4) ? (has_iupac ? 31 : 4) : 20;
+        const int P = weighted_column_classes_rt(last_st, N, M, aln, order, clut, P_in, rep_in, weights_in, rep_idx.data(), weights_out);
+        *out_P = P;
+        if (P <= 0) return -1;
+
+        // 2. Sequential 16-thread wave compaction `[N, M]` -> `[N, dst_row_bytes]` (applying `comp_lut` during pack!)
+        const size_t dst_row_bytes = (pack_dna4 == 2) ? (size_t)((P + 2) / 3)
+                                   : (pack_dna4 == 1) ? (size_t)((P + 1) / 2)
+                                   : (size_t)P;
+        constexpr int WAVE = 512;
+        std::vector<uint8_t> wave_buf((size_t)std::min(N, WAVE) * dst_row_bytes);
+        const int* rep_p = rep_idx.data();
+        const bool allow_iu = (has_iupac != 0);
+        for (int u0 = 0; u0 < N; u0 += WAVE) {
+            const int cnt = std::min(WAVE, N - u0);
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) if ((size_t)cnt * P > 16384)
+#endif
+            for (int r = 0; r < cnt; ++r) {
+                const uint8_t* src = aln + (size_t)(u0 + r) * M;
+                uint8_t* dst = wave_buf.data() + (size_t)r * dst_row_bytes;
+                auto rd = [&](int col) -> uint8_t { const uint8_t v = src[col]; return clut ? clut[v] : v; };
+                if (pack_dna4 == 2) {
+                    const int trip = P / 3;
+                    for (int j = 0; j < trip; ++j) {
+                        const uint8_t c0 = std::min<uint8_t>(4u, rd(rep_p[3 * j + 0]));
+                        const uint8_t c1 = std::min<uint8_t>(4u, rd(rep_p[3 * j + 1]));
+                        const uint8_t c2 = std::min<uint8_t>(4u, rd(rep_p[3 * j + 2]));
+                        dst[j] = (uint8_t)(c0 + 5u * c1 + 25u * c2);
+                    }
+                    const int rem = P - 3 * trip;
+                    if (rem > 0) {
+                        const uint8_t c0 = std::min<uint8_t>(4u, rd(rep_p[3 * trip]));
+                        const uint8_t c1 = (rem > 1) ? std::min<uint8_t>(4u, rd(rep_p[3 * trip + 1])) : 4u;
+                        dst[trip] = (uint8_t)(c0 + 5u * c1 + 100u);
+                    }
+                } else if (pack_dna4 == 1) {
+                    const int pairs = P / 2;
+                    for (int j = 0; j < pairs; ++j) {
+                        const uint8_t n0 = cladon::pathml::Data<4>::to_dna_nibble(rd(rep_p[2 * j]), allow_iu);
+                        const uint8_t n1 = cladon::pathml::Data<4>::to_dna_nibble(rd(rep_p[2 * j + 1]), allow_iu);
+                        dst[j] = (uint8_t)(n0 | (n1 << 4));
+                    }
+                    if (P & 1) {
+                        const uint8_t n0 = cladon::pathml::Data<4>::to_dna_nibble(rd(rep_p[P - 1]), allow_iu);
+                        dst[pairs] = (uint8_t)(n0 | 0xF0u);
+                    }
+                } else {
+                    for (int c = 0; c < P; ++c) dst[c] = rd(rep_p[c]);
+                }
+            }
+            std::memcpy(aln + (size_t)u0 * dst_row_bytes, wave_buf.data(), (size_t)cnt * dst_row_bytes);
+        }
+
+        // 3. Permute rows by `order` on ONLY the compacted `[N, dst_row_bytes]` matrix (`160 MB` vs `1,920 MB` = `12x` less DRAM!)
+        std::vector<uint8_t> done(N, 0);
+        std::vector<int> cyc_starts;
+        for (int i = 0; i < N; ++i) {
+            if (done[i] || order[i] == i) { done[i] = 1; continue; }
+            cyc_starts.push_back(i);
+            int cur = i;
+            while (!done[cur]) { done[cur] = 1; cur = order[cur]; }
+        }
+        if (!cyc_starts.empty() && dst_row_bytes > 0) {
+#ifdef _OPENMP
+            const int max_t = std::max(1, omp_get_max_threads());
+#else
+            const int max_t = 1;
+#endif
+            const int n_stripes = std::min(max_t, std::max(1, (int)(dst_row_bytes / 64)));
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) num_threads(n_stripes) if ((size_t)N * dst_row_bytes > 65536 && n_stripes > 1)
+#endif
+            for (int st = 0; st < n_stripes; ++st) {
+                const size_t c0 = (size_t)st * dst_row_bytes / n_stripes;
+                const size_t c1 = (size_t)(st + 1) * dst_row_bytes / n_stripes;
+                const size_t slen = c1 - c0;
+                std::vector<uint8_t> tmp(slen);
+                for (int start : cyc_starts) {
+                    std::memcpy(tmp.data(), aln + (size_t)start * dst_row_bytes + c0, slen);
+                    int cur = start;
+                    while (true) {
+                        const int src_r = order[cur];
+                        uint8_t* dst_p = aln + (size_t)cur * dst_row_bytes + c0;
+                        if (src_r == start) {
+                            std::memcpy(dst_p, tmp.data(), slen);
+                            break;
+                        }
+                        std::memcpy(dst_p, aln + (size_t)src_r * dst_row_bytes + c0, slen);
+                        cur = src_r;
+                    }
+                }
+            }
+        }
+        return (int64_t)dst_row_bytes;
+    } catch (...) {
+        return -1;
+    }
+}
+
+static bool read_copies(int N, int n_copies, const int* copy_of, std::vector<int>& of) {
+    if (n_copies < 0 || n_copies > N || (n_copies > 0 && !copy_of)) return false;
+    of.assign(copy_of, copy_of + n_copies);
+    for (int k = 0; k < n_copies; ++k) if (of[k] < 0 || of[k] >= N || (k > 0 && of[k] <= of[k - 1])) return false;
+    return true;
+}
+
+int cladon_infer_tree_quotient(
+    int N, int M, int P_pat, int S_dim,
+    uint8_t* pat_rows,
+    const int* pat_weights,
+    int is_packed_dna4,
+    int has_iupac_in,
+    int disposable_rows,
+    int n_cand_models,
+    const int* cand_extra_params,
+    const double* cand_pi,
+    const double* cand_ev,
+    const double* cand_U,
+    const double* cand_Uinv,
+    const char* const* taxon_names,
+    int collapse_polytomies,
+    double min_support_collapse,
+    const int* times,      // [N] how often every row occurs in the whole alignment
+    int n_copies,          // rows N .. N + n_copies - 1 (named too) repeat rows copy_of[k], of sequences that occur more than once
+    const int* copy_of
+) {
+    g_last_phylo = LastPhyloResult{};
+    if (N < 3 || M <= 0 || P_pat <= 0 || (S_dim != 4 && S_dim != 20)) return 1;
+    std::vector<int> of;
+    if (!read_copies(N, n_copies, copy_of, of)) return 1;
+    std::vector<std::string> names(taxon_names, taxon_names + N + n_copies);
+    try {
         auto infer = [&](auto states) {
-            return cladon::pathml::infer_ml_tree<decltype(states)::value>(N, M, aln, n_cand_models, cand_extra_params, cand_pi, cand_ev, cand_U, cand_Uinv);
+            return cladon::pathml::infer_ml_tree_quotient<decltype(states)::value>(
+                N, M, P_pat, pat_rows, pat_weights, is_packed_dna4, has_iupac_in != 0,
+                n_cand_models, cand_extra_params, cand_pi, cand_ev, cand_U, cand_Uinv,
+                disposable_rows != 0, times, of
+            );
         };
         const auto best = S_dim == 4 ? infer(std::integral_constant<int, 4>{}) : infer(std::integral_constant<int, 20>{});
         g_last_phylo.newick = best.tree.to_newick(names, collapse_polytomies != 0, min_support_collapse);
@@ -827,371 +1386,277 @@ int cladon_infer_tree(
         return 0;
 #ifdef CLADON_CUDA
     } catch (const cladon::pathml::device::Unavailable&) {
-        return 2;  // allow the caller to use the CPU implementation instead
+        return 2;
 #endif
     } catch (const std::exception&) {
         return 1;
     }
-
-    // 1. Initial Tree: exact BIONJ (N <= 1200) or recursive sqrt(N) Landmark-BIONJ (N > 1200)
-    UnrootedTree T;
-    if (dist_init && N <= 1200) {
-        T = build_bionj(N, dist_init);
-    } else {
-        T = build_fast_large_tree(N, M, S_dim, aln, cand_pi);
-    }
-
-    // 2. Setup Felsenstein ML Engine (lean uint8 tips + FP32 internal CLVs for N > 2000!)
-    FILE* stage_fp = nullptr;
-    auto stage_t0 = std::chrono::steady_clock::now();
-    auto stage_tprev = stage_t0;
-    if (const char* slp = std::getenv("CLADON_STAGE_LOG"); slp && slp[0]) {
-        stage_fp = std::fopen(slp, "w");
-    }
-    auto log_stage = [&](const char* name, double ll_val, int64_t c1 = 0, int64_t c2 = 0) {
-        if (!stage_fp) return;
-        auto now = std::chrono::steady_clock::now();
-        double dt = std::chrono::duration<double>(now - stage_tprev).count();
-        double el = std::chrono::duration<double>(now - stage_t0).count();
-        std::fprintf(stage_fp, "STAGE\t%s\t%.4f\t%.4f\t%.6f\t%lld\t%lld\n", name, dt, el, ll_val, (long long)c1, (long long)c2);
-        std::fflush(stage_fp);
-        stage_tprev = now;
-    };
-    eng.stage_log_fp = stage_fp;
-    eng.stage_t0 = stage_t0;
-    auto load_cand = [&](int cid) {
-        eng.model.S = S_dim;
-        eng.model.pi.assign(cand_pi + (size_t)cid * S_dim, cand_pi + (size_t)(cid + 1) * S_dim);
-        eng.model.evals.assign(cand_ev + (size_t)cid * S_dim, cand_ev + (size_t)(cid + 1) * S_dim);
-        eng.model.U.assign(cand_U + (size_t)cid * S_dim * S_dim, cand_U + (size_t)(cid + 1) * S_dim * S_dim);
-        eng.model.Uinv.assign(cand_Uinv + (size_t)cid * S_dim * S_dim, cand_Uinv + (size_t)(cid + 1) * S_dim * S_dim);
-    };
-    load_cand(0);
-
-    bool large_n = (N > 2000);
-    int best_cid = 0;
-    double alpha_init = 1.0;
-    std::vector<int> col_rate_cls;
-    std::vector<double> cat8_rates;
-
-    // 3a. For N > 1200, run 128-taxon backbone BIC model selection (and initial Gamma alpha estimate)
-    //     BEFORE BME-SPR so spectral CTMC profile distances use the selected substitution model and alpha!
-    if (N > 1200 && n_cand_models > 1 && !(use_c20_model && S_dim == 20 && c20_pi && col_struct_cls)) {
-        int sub_n = 128;
-        std::vector<uint8_t> sub_aln((size_t)sub_n * M);
-        for (int i = 0; i < sub_n; ++i) {
-            int src = (int)((int64_t)i * N / sub_n);
-            std::memcpy(sub_aln.data() + (size_t)i * M, aln + (size_t)src * M, (size_t)M);
-        }
-        UnrootedTree T_sub = build_fast_large_tree(sub_n, M, S_dim, sub_aln.data(), cand_pi);
-        PhyloMLEngine sub_eng;
-        sub_eng.R = 4;
-        PhyloMLEngine::make_gamma4_rates(1.0, sub_eng.cat_rates, sub_eng.cat_weights, 4);
-        sub_eng.setup_patterns(sub_n, M, S_dim, sub_aln.data(), col_gamma, nullptr);
-        sub_eng.has_aux_indel = false;
-        sub_eng.alloc_clvs(T_sub);
-        double best_bic = 1e300;
-        double logM = std::log((double)std::max(2, M));
-        for (int cid = 0; cid < n_cand_models; ++cid) {
-            sub_eng.model.S = S_dim;
-            sub_eng.model.pi.assign(cand_pi + (size_t)cid * S_dim, cand_pi + (size_t)(cid + 1) * S_dim);
-            sub_eng.model.evals.assign(cand_ev + (size_t)cid * S_dim, cand_ev + (size_t)(cid + 1) * S_dim);
-            sub_eng.model.U.assign(cand_U + (size_t)cid * S_dim * S_dim, cand_U + (size_t)(cid + 1) * S_dim * S_dim);
-            sub_eng.model.Uinv.assign(cand_Uinv + (size_t)cid * S_dim * S_dim, cand_Uinv + (size_t)(cid + 1) * S_dim * S_dim);
-            sub_eng.invalidate_all();
-            double ll_c = sub_eng.edge_loglik(T_sub, 0, T_sub.edges[0].length);
-            int k_ex = cand_extra_params ? cand_extra_params[cid] : 0;
-            double bic = -2.0 * ll_c + (double)k_ex * logM;
-            if (bic < best_bic) { best_bic = bic; best_cid = cid; }
-        }
-        load_cand(best_cid);
-        sub_eng.model = eng.model;
-        // Quick 4-step golden-section alpha estimate on the 128-taxon backbone for spectral distance inversion
-        double a_lo = std::log(0.2), a_hi = std::log(6.0);
-        constexpr double GR = 0.6180339887498949;
-        auto eval_sa = [&](double la) -> double {
-            PhyloMLEngine::make_gamma4_rates(std::exp(la), sub_eng.cat_rates, sub_eng.cat_weights, 4);
-            sub_eng.invalidate_all();
-            return sub_eng.edge_loglik(T_sub, 0, T_sub.edges[0].length);
-        };
-        double x1 = a_hi - GR * (a_hi - a_lo), x2 = a_lo + GR * (a_hi - a_lo);
-        double f1 = eval_sa(x1), f2 = eval_sa(x2);
-        for (int it = 0; it < 4; ++it) {
-            if (f1 > f2) { a_hi = x2; x2 = x1; f2 = f1; x1 = a_hi - GR * (a_hi - a_lo); f1 = eval_sa(x1); }
-            else         { a_lo = x1; x1 = x2; f1 = f2; x2 = a_lo + GR * (a_hi - a_lo); f2 = eval_sa(x2); }
-        }
-        alpha_init = std::exp(0.5 * (a_lo + a_hi));
-        if (large_n) {
-            // Polish backbone branches once and assign each site to 1 of 8 discrete Gamma-quantile rates (CAT8, R=1)
-            PhyloMLEngine::make_gamma4_rates(alpha_init, sub_eng.cat_rates, sub_eng.cat_weights, 4);
-            sub_eng.invalidate_all();
-            for (int e = 0; e < (int)T_sub.edges.size(); ++e) sub_eng.optimize_branch(T_sub, e, 2);
-            std::vector<double> r_hat;
-            sub_eng.compute_col_post_mean_rates(T_sub, r_hat);
-            std::vector<double> cat8_w;
-            PhyloMLEngine::make_gamma4_rates(alpha_init, cat8_rates, cat8_w, 20);
-            col_rate_cls.resize(M, 0);
-            for (int c = 0; c < M; ++c) {
-                int best_rc = 0;
-                double best_d = std::fabs(std::log(std::max(r_hat[c], 1e-4)) - std::log(std::max(cat8_rates[0], 1e-4)));
-                for (int rc = 1; rc < (int)cat8_rates.size(); ++rc) {
-                    double d = std::fabs(std::log(std::max(r_hat[c], 1e-4)) - std::log(std::max(cat8_rates[rc], 1e-4)));
-                    if (d < best_d) { best_d = d; best_rc = rc; }
-                }
-                col_rate_cls[c] = best_rc;
-            }
-        }
-    }
-
-    const bool use_cat8 = (large_n && !col_rate_cls.empty() && !has_c20_req);
-    eng.setup_patterns(
-        N, M, S_dim, aln, col_gamma,
-        has_c20_req ? col_struct_cls : nullptr,
-        use_cat8 ? col_rate_cls.data() : nullptr,
-        use_indel_model != 0
-    );
-    eng.R = use_cat8 ? 1 : (large_n ? 2 : 4);
-    eng.has_cat8 = use_cat8;
-    if (use_cat8) eng.cat8_rates = cat8_rates;
-    PhyloMLEngine::make_gamma4_rates(alpha_init, eng.cat_rates, eng.cat_weights, eng.R);
-
-    if (use_c20_model && S_dim == 20 && c20_pi && col_struct_cls) {
-        eng.has_c20 = true;
-        eng.c20_models.resize(20);
-        for (int s = 0; s < 20; ++s) {
-            eng.c20_models[s].S = 20;
-            eng.c20_models[s].pi.assign(c20_pi + s * 20, c20_pi + (s + 1) * 20);
-            eng.c20_models[s].evals.assign(c20_ev + s * 20, c20_ev + (s + 1) * 20);
-            eng.c20_models[s].U.assign(c20_U + s * 400, c20_U + (s + 1) * 400);
-            eng.c20_models[s].Uinv.assign(c20_Uinv + s * 400, c20_Uinv + (s + 1) * 400);
-        }
-    }
-
-    // 3b. For N > 1200, run BME-SPR now (before allocating full-tree ML CLVs to keep peak RAM minimal).
-    if (N > 1200) {
-        bme_refine_large_tree(T, M, S_dim, aln, &eng.model, 4, 10, alpha_init);
-    }
-    if (!eng.use_f32_clv && (size_t)(2 * N) * 2ULL * (size_t)eng.P * (size_t)eng.R * (size_t)S_dim * sizeof(double) > (2ULL << 30)) {
-        eng.use_f32_clv = true;
-    }
-    eng.alloc_clvs(T);
-
-    // 4. For N <= 1200, run BIC model selection on the start tree.
-    if (N <= 1200 && n_cand_models > 1 && !eng.has_c20) {
-        double best_bic = 1e300;
-        double logM = std::log((double)std::max(2, M));
-        for (int cid = 0; cid < n_cand_models; ++cid) {
-            load_cand(cid);
-            eng.invalidate_all();
-            double ll_c = eng.edge_loglik(T, 0, T.edges[0].length);
-            int k_ex = cand_extra_params ? cand_extra_params[cid] : 0;
-            double bic = -2.0 * ll_c + (double)k_ex * logM;
-            if (bic < best_bic) { best_bic = bic; best_cid = cid; }
-        }
-        load_cand(best_cid);
-        eng.invalidate_all();
-    }
-
-    if (N > 128 && N <= 1200) {
-        bme_refine_large_tree(T, M, S_dim, aln, &eng.model, (N > 1000) ? 4 : 2, 10, alpha_init);
-        eng.invalidate_all();
-    }
-    if (N >= 16 && !large_n) {
-        double ll_bionj = 0.0;
-        for (int p = 0; p < 2; ++p) for (int e = 0; e < (int)T.edges.size(); ++e) ll_bionj = eng.optimize_branch(T, e, 2);
-        int tb_nni = (eng.P <= 32768) ? 8 : 1;
-        for (int r = 0; r < tb_nni; ++r) { double prev = ll_bionj; int sw = eng.nni_sweep(T, ll_bionj, false); if (sw == 0 || (ll_bionj - prev) <= std::max(1e-2, 1e-5 * std::fabs(ll_bionj))) break; }
-        UnrootedTree T_mp = build_fitch_mp_tree(N, M, S_dim, aln);
-        if ((int)T_mp.edges.size() == (int)T.edges.size()) {
-            eng.invalidate_all();
-            double ll_mp = 0.0;
-            for (int p = 0; p < 2; ++p) for (int e = 0; e < (int)T_mp.edges.size(); ++e) ll_mp = eng.optimize_branch(T_mp, e, 2);
-            for (int r = 0; r < tb_nni; ++r) { double prev = ll_mp; int sw = eng.nni_sweep(T_mp, ll_mp, false); if (sw == 0 || (ll_mp - prev) <= std::max(1e-2, 1e-5 * std::fabs(ll_mp))) break; }
-            if (ll_mp > ll_bionj) T = std::move(T_mp);
-            eng.invalidate_all();
-        }
-    }
-    g_last_phylo.best_model_idx = best_cid;
-
-    // 5. Initial branch polish + Gamma alpha & mu_indel ML optimization at EVERY N (removed N <= 500 gate!)
-    double cur_ll = 0.0;
-    int init_it = large_n ? 1 : 3;
-    for (int e = 0; e < (int)T.edges.size(); ++e) cur_ll = eng.optimize_branch(T, e, init_it);
-
-    double best_alpha = alpha_init;
-    if (!use_cat8) {
-        double a_lo = std::log(0.15), a_hi = std::log(8.0);
-        constexpr double GR = 0.6180339887498949;
-        auto eval_alpha = [&](double la) -> double {
-            double a = std::exp(la);
-            PhyloMLEngine::make_gamma4_rates(a, eng.cat_rates, eng.cat_weights, eng.R);
-            eng.invalidate_all();
-            return eng.edge_loglik(T, 0, T.edges[0].length);
-        };
-        double x1 = a_hi - GR * (a_hi - a_lo), x2 = a_lo + GR * (a_hi - a_lo);
-        double f1 = eval_alpha(x1), f2 = eval_alpha(x2);
-        int g_it = large_n ? 4 : 7;
-        for (int it = 0; it < g_it; ++it) {
-            if (f1 > f2) { a_hi = x2; x2 = x1; f2 = f1; x1 = a_hi - GR * (a_hi - a_lo); f1 = eval_alpha(x1); }
-            else         { a_lo = x1; x1 = x2; f1 = f2; x2 = a_lo + GR * (a_hi - a_lo); f2 = eval_alpha(x2); }
-        }
-        best_alpha = std::exp(0.5 * (a_lo + a_hi));
-        PhyloMLEngine::make_gamma4_rates(best_alpha, eng.cat_rates, eng.cat_weights, eng.R);
-        eng.invalidate_all();
-        cur_ll = eng.edge_loglik(T, 0, T.edges[0].length);
-    }
-
-    // Hobolth-Jensen (2005) exact spectral-integral EM for DNA/RNA GTR exchangeabilities
-    if (S_dim == 4 && !eng.has_c20 && !eng.has_cat8) {
-        eng.optimize_gtr_em(T, 4);
-        cur_ll = eng.edge_loglik(T, 0, T.edges[0].length);
-    }
-
-    if (eng.has_aux_indel) {
-        double m_lo = std::log(0.005), m_hi = std::log(0.80);
-        constexpr double GR = 0.6180339887498949;
-        auto eval_mu = [&](double lm) -> double {
-            eng.mu_indel = std::exp(lm);
-            std::fill(eng.ind_valid.begin(), eng.ind_valid.end(), 0);
-            return eng.edge_loglik(T, 0, T.edges[0].length);
-        };
-        double x1 = m_hi - GR * (m_hi - m_lo), x2 = m_lo + GR * (m_hi - m_lo);
-        double f1 = eval_mu(x1), f2 = eval_mu(x2);
-        for (int it = 0; it < 6; ++it) {
-            if (f1 > f2) { m_hi = x2; x2 = x1; f2 = f1; x1 = m_hi - GR * (m_hi - m_lo); f1 = eval_mu(x1); }
-            else         { m_lo = x1; x1 = x2; f1 = f2; x2 = m_lo + GR * (m_hi - m_lo); f2 = eval_mu(x2); }
-        }
-        eng.mu_indel = std::exp(0.5 * (m_lo + m_hi));
-        std::fill(eng.ind_valid.begin(), eng.ind_valid.end(), 0);
-        cur_ll = eng.edge_loglik(T, 0, T.edges[0].length);
-    }
-
-    log_stage("starts_and_setup", cur_ll, N, M);
-    // 6. Unified self-stopping ML NNI + O(1) zero-copy 2-hop SPR + self-widening lazy ML SPR
-    int tot_nni = 0, tot_spr = 0;
-    auto ll_tol = [&](double ll) -> double { return std::max(1e-3, 1e-7 * std::fabs(ll)); };
-    bool cat_refreshed = false;
-    auto run_nni_until_converged = [&](bool polish_first) {
-        std::vector<uint8_t> dirty_e(T.edges.size(), 1);
-        for (int r = 0; r < 64; ++r) {
-            double prev_ll = cur_ll;
-            int sw = eng.nni_sweep(T, cur_ll, polish_first && (r < 2), &dirty_e);
-            tot_nni += sw;
-            // On the named megascale CAT20 path (N > 2,000), refresh per-site rate classes on the full tree once NNI settles
-            if (large_n && use_cat8 && !cat_refreshed && (r == 5 || sw == 0)) {
-                cat_refreshed = true;
-                std::vector<int> new_cls;
-                eng.refresh_cat_rates_full_tree(T, cat8_rates, new_cls);
-                std::fill(dirty_e.begin(), dirty_e.end(), 1);
-                if ((int)new_cls.size() == M) {
-                    eng.setup_patterns(
-                        N, M, S_dim, aln, col_gamma,
-                        (use_c20_model && S_dim == 20 && col_struct_cls) ? col_struct_cls : nullptr,
-                        new_cls.data(),
-                        use_indel_model != 0
-                    );
-                    eng.alloc_clvs(T);
-                    cur_ll = eng.edge_loglik(T, 0, T.edges[0].length);
-                    continue;
-                }
-            }
-            if (sw == 0 || (cur_ll - prev_ll) <= ll_tol(cur_ll)) break;
-        }
-    };
-    run_nni_until_converged(true);
-    log_stage("initial_nni", cur_ll, tot_nni, 0);
-    // Fast O(1) zero-copy 2-hop SPR sweep runs on EVERY size (both FP64 and named megascale FP32 CAT20!)
-    {
-        int spr2_cap = large_n ? 1000 : -1;
-        for (int s = 0; s < (large_n ? 1 : 4); ++s) {
-            double prev_ll = cur_ll;
-            int mv = eng.spr2_sweep(T, cur_ll, spr2_cap);
-            tot_spr += mv;
-            if (mv == 0 || (cur_ll - prev_ll) <= std::max(1e-3, 1e-6 * std::fabs(cur_ll))) break;
-            run_nni_until_converged(true);
-        }
-    }
-    log_stage("spr2", cur_ll, tot_spr, 0);
-    if (!large_n) {
-        // Scale-invariant self-widening lazy ML-SPR starting at r=3 (beyond 2-hop SPR!),
-        // widening r -> r+1 ONLY while the shell's gain exceeds max(1.0, 2e-5 * |LL|).
-        int cur_rad = 3;
-        int empty_shells = 0;
-        const double spr_round_tol = std::max(1e-3, 1e-6 * std::fabs(cur_ll));
-        for (;;) {
-            double rad_start_ll = cur_ll;
-            int rad_moves = 0;
-            int64_t rad_evals = 0;
-            std::vector<uint8_t> active((size_t)T.edges.size(), 1), next_active;
-            for (int s = 0; s < 4; ++s) {
-                double prev_ll = cur_ll;
-                int min_r = (s == 0 && cur_rad > 3) ? cur_rad : 3;
-                int mv = eng.spr_sweep(T, cur_ll, cur_rad, (s == 0) ? nullptr : &active, &next_active, min_r, &rad_evals);
-                tot_spr += mv;
-                rad_moves += mv;
-                if (mv == 0 || (cur_ll - prev_ll) <= spr_round_tol) break;
-                run_nni_until_converged(true);
-                active.swap(next_active);
-            }
-            double rad_dll = cur_ll - rad_start_ll;
-            if (stage_fp) { char rbuf[32]; std::snprintf(rbuf, sizeof(rbuf), "spr_r%d", cur_rad); log_stage(rbuf, cur_ll, rad_evals, rad_moves); }
-            if (rad_moves == 0 || rad_dll <= std::max(1.0, 2e-5 * std::fabs(cur_ll))) {
-                empty_shells++;
-                if (empty_shells >= 2 || rad_evals > 4000) break;
-            } else {
-                empty_shells = 0;
-            }
-            cur_rad++;
-        }
-    }
-
-    log_stage("spr_done", cur_ll, tot_spr, tot_nni);
-    // Re-polish Gamma alpha after topology changes (skip redundant 2nd full pass on megascale N>2000)
-    if (!large_n) {
-        double lo = std::log(std::max(0.12, best_alpha * 0.4));
-        double hi = std::log(std::min(12.0, best_alpha * 2.5));
-        constexpr double GR = 0.6180339887498949;
-        double best_a_mon = best_alpha, best_ll_mon = cur_ll;
-        auto eval_a = [&](double la) -> double {
-            PhyloMLEngine::make_gamma4_rates(std::exp(la), eng.cat_rates, eng.cat_weights, eng.R);
-            eng.invalidate_all();
-            double v = eng.edge_loglik(T, 0, T.edges[0].length);
-            if (v > best_ll_mon) { best_ll_mon = v; best_a_mon = std::exp(la); }
-            return v;
-        };
-        double x1 = hi - GR * (hi - lo), x2 = lo + GR * (hi - lo);
-        double f1 = eval_a(x1), f2 = eval_a(x2);
-        for (int it = 0; it < 5; ++it) {
-            if (f1 > f2) { hi = x2; x2 = x1; f2 = f1; x1 = hi - GR * (hi - lo); f1 = eval_a(x1); }
-            else         { lo = x1; x1 = x2; f1 = f2; x2 = lo + GR * (hi - lo); f2 = eval_a(x2); }
-        }
-        eval_a(0.5 * (lo + hi));
-        best_alpha = best_a_mon;
-        PhyloMLEngine::make_gamma4_rates(best_alpha, eng.cat_rates, eng.cat_weights, eng.R);
-        eng.invalidate_all();
-        if (S_dim == 4 && !eng.has_c20 && (tot_nni > 0 || tot_spr > 0)) {
-            eng.optimize_gtr_em(T, 3);
-        }
-    }
-
-    int fin_it = large_n ? 2 : 4;
-    for (int e = 0; e < (int)T.edges.size(); ++e) cur_ll = eng.optimize_branch(T, e, fin_it);
-    double c_hac = eng.compute_hac_and_supports(T);
-
-    g_last_phylo.newick = T.to_newick(names, collapse_polytomies != 0, min_support_collapse);
-    g_last_phylo.loglik = cur_ll;
-    g_last_phylo.c_hac = c_hac;
-    g_last_phylo.gamma_alpha = best_alpha;
-    g_last_phylo.mu_indel = eng.mu_indel;
-    g_last_phylo.n_nni = tot_nni;
-    g_last_phylo.n_spr = tot_spr;
-    g_last_phylo.used_c20 = eng.has_c20 ? 1 : 0;
-    g_last_phylo.used_indel = eng.has_aux_indel ? 1 : 0;
-    g_last_phylo.used_pathml = 0;
-    g_last_phylo.used_R = eng.R;
-    if (stage_fp) { log_stage("support_and_done", cur_ll, tot_nni, tot_spr); std::fclose(stage_fp); }
-    return 0;
 }
+
+int cladon_column_classes(int n, int m, const uint8_t* raw, int* index, int* counts) {
+    if (n <= 0 || m <= 0 || !raw || !index || !counts) return -1;
+    try {
+#ifdef _OPENMP
+        const int max_t = std::max(1, omp_get_max_threads());
+#else
+        const int max_t = 1;
+#endif
+        if ((size_t)n * m >= 524288 && m >= 512 && max_t > 1) {
+            const int n_chunks = std::min(max_t, m / 128);
+            std::vector<std::vector<int>> c_idx(n_chunks), c_cnt(n_chunks);
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) num_threads(n_chunks)
+#endif
+            for (int ci = 0; ci < n_chunks; ++ci) {
+                const int c0 = (int)((size_t)ci * m / n_chunks);
+                const int c1 = (int)((size_t)(ci + 1) * m / n_chunks);
+                const int len = c1 - c0;
+                auto& li = c_idx[ci];
+                auto& lc = c_cnt[ci];
+                li.resize(len);
+                lc.resize(len);
+                for (int k = 0; k < len; ++k) li[k] = c0 + k;
+                struct Pref { int b, e, row; };
+                std::vector<Pref> stk{{0, len, 0}};
+                std::vector<int> sc(len);
+                int lp = 0;
+                while (!stk.empty()) {
+                    auto [b, e, row] = stk.back();
+                    stk.pop_back();
+                    while (e - b > 1 && row < n) {
+                        const uint8_t* r = raw + (size_t)row * (size_t)m;
+                        int next[32]{};
+                        for (int k = b; k < e; ++k) ++next[std::min<int>(31, r[li[k]])];
+                        ++row;
+                        if (next[std::min<int>(31, r[li[b]])] == e - b) continue;
+                        int pos = e;
+                        for (int s = 31; s >= 0; --s) if (next[s]) {
+                            stk.push_back({pos - next[s], pos, row});
+                            pos -= next[s];
+                            next[s] = pos;
+                        }
+                        for (int k = b; k < e; ++k) sc[next[std::min<int>(31, r[li[k]])]++] = li[k];
+                        std::copy(sc.begin() + b, sc.begin() + e, li.begin() + b);
+                        e = b;
+                    }
+                    if (b < e) {
+                        li[lp] = li[b];
+                        lc[lp++] = e - b;
+                    }
+                }
+                li.resize(lp);
+                lc.resize(lp);
+            }
+            std::vector<int> m_rep, m_w;
+            for (int ci = 0; ci < n_chunks; ++ci) {
+                m_rep.insert(m_rep.end(), c_idx[ci].begin(), c_idx[ci].end());
+                m_w.insert(m_w.end(), c_cnt[ci].begin(), c_cnt[ci].end());
+            }
+            return weighted_column_classes_rt(31, n, m, raw, nullptr, nullptr, (int)m_rep.size(), m_rep.data(), m_w.data(), index, counts);
+        }
+        return cladon::pathml::column_classes<31>(n, m, raw, index, counts);
+    } catch (const std::exception&) {
+        return -1;
+    }
+}
+// Maximum-likelihood tree with branch supports. Nucleotide and protein alignments of every size take the same search
+// (cladon_tree_search.hpp); the optional indel channel and the optional structure-aware 20-class mixture add likelihood channels to it
+// (cladon_multichannel_pathml.hpp).
+int cladon_infer_tree(
+    int N, int M, int S_dim,
+    const uint8_t* aln,
+    const int* col_struct_cls,
+    int n_cand_models,            // >= 1; the best is chosen by BIC
+    const int* cand_extra_params, // [n_cand_models] extra free params for BIC (0 for LG/WAG/JTT/Q.pfam, 19 for +F)
+    const double* cand_pi,        // [n_cand_models * S_dim]
+    const double* cand_ev,        // [n_cand_models * S_dim]
+    const double* cand_U,         // [n_cand_models * S_dim * S_dim]
+    const double* cand_Uinv,      // [n_cand_models * S_dim * S_dim]
+    const double* c20_pi, const double* c20_ev, const double* c20_U, const double* c20_Uinv,
+    const char* const* taxon_names,
+    int use_indel_model,
+    int use_c20_model,
+    int collapse_polytomies,
+    double min_support_collapse,
+    const int* times, int n_copies, const int* copy_of      // as for cladon_infer_tree_quotient
+) {
+    g_last_phylo = LastPhyloResult{};
+    if (N < 3 || M <= 0) return 1;
+    std::vector<int> of;
+    if (!read_copies(N, n_copies, copy_of, of)) return 1;
+    std::vector<std::string> names(taxon_names, taxon_names + N + n_copies);
+
+    const bool has_c20_req = (use_c20_model && S_dim == 20 && c20_pi && col_struct_cls);
+    cladon::pathml::IndelChannelData ind_ch;
+    if (use_indel_model) ind_ch = cladon::pathml::extract_internal_indels(N, M, S_dim, aln, times);
+    const bool use_mc = has_c20_req || (ind_ch.M_ind > 0);
+
+    if (S_dim == 4 || S_dim == 20) try {
+        cladon::pathml::InferredTree best;
+        if (!use_mc) {
+            auto infer = [&](auto states) {
+                return cladon::pathml::infer_ml_tree<decltype(states)::value>(
+                    N, M, aln, n_cand_models, cand_extra_params, cand_pi, cand_ev, cand_U, cand_Uinv, times, of);
+            };
+            best = (S_dim == 4) ? infer(std::integral_constant<int, 4>{}) : infer(std::integral_constant<int, 20>{});
+        } else {
+            cladon::pathml::MultiChannelConfig cfg;
+            cfg.has_c20 = has_c20_req;
+            cfg.col_struct_cls = col_struct_cls;
+            cfg.c20_pi = c20_pi;
+            cfg.c20_ev = c20_ev;
+            cfg.c20_U = c20_U;
+            cfg.c20_Uinv = c20_Uinv;
+            cfg.indel = std::move(ind_ch);
+            auto infer_mc = [&](auto states) {
+                return cladon::pathml::infer_multichannel_ml_tree<decltype(states)::value>(
+                    N, M, aln, n_cand_models, cand_extra_params, cand_pi, cand_ev, cand_U, cand_Uinv, cfg, of);
+            };
+            best = (S_dim == 4) ? infer_mc(std::integral_constant<int, 4>{}) : infer_mc(std::integral_constant<int, 20>{});
+        }
+        g_last_phylo.newick = best.tree.to_newick(names, collapse_polytomies != 0, min_support_collapse);
+        g_last_phylo.loglik = best.ll;
+        g_last_phylo.c_hac = 1.0;
+        g_last_phylo.gamma_alpha = best.alpha;
+        g_last_phylo.mu_indel = best.mu_indel;
+        g_last_phylo.n_nni = best.interchanges;
+        g_last_phylo.n_spr = best.regrafts;
+        g_last_phylo.best_model_idx = best.model;
+        g_last_phylo.used_c20 = best.used_c20;
+        g_last_phylo.used_indel = best.used_indel;
+        g_last_phylo.used_pathml = 1;
+        g_last_phylo.used_R = 4;
+        return 0;
+#ifdef CLADON_CUDA
+    } catch (const cladon::pathml::device::Unavailable&) {
+        return 2;
+#endif
+    } catch (const std::exception&) {
+        return 1;
+    }
+    return 1;
+}
+
+
+// Joint edge-proportional partitioned ML tree inference (also supports -t starting tree & -g constraints).
+int cladon_infer_partitioned_tree(
+    int N,
+    int n_parts,
+    const int* part_M,
+    const int* part_S,
+    const int64_t* part_aln_off,
+    const uint8_t* part_aln,
+    const int* part_n_cand,
+    const int* part_cand_off,
+    const int* cand_extra,
+    const int64_t* cand_pi_off,
+    const int64_t* cand_mat_off,
+    const double* cand_pi,
+    const double* cand_ev,
+    const double* cand_U,
+    const double* cand_Uinv,
+    const int* part_fit_gtr,
+    int has_init_edges,
+    const int* init_u,
+    const int* init_v,
+    const double* init_bl,
+    int n_constr,
+    int n_words,
+    const uint64_t* constr_mask,
+    const uint64_t* constr_side,
+    const char* const* taxon_names,
+    int collapse_polytomies,
+    double min_support_collapse,
+    double* out_part_stats
+) {
+    g_last_phylo = LastPhyloResult{};
+    if (N < 3 || n_parts < 1) return 1;
+    std::vector<std::string> names(N);
+    for (int i = 0; i < N; ++i) names[i] = taxon_names[i];
+
+    try {
+        bool all_dna = true;
+        int concat_M = 0;
+        std::vector<cladon::pathml::PartitionInputDesc> parts(n_parts);
+        for (int p = 0; p < n_parts; ++p) {
+            if (part_S[p] != 4) all_dna = false;
+            concat_M += part_M[p];
+            const int c0 = part_cand_off[p];
+            parts[p].M = part_M[p];
+            parts[p].S = part_S[p];
+            parts[p].aln = part_aln + part_aln_off[p];
+            parts[p].n_cand = part_n_cand[p];
+            parts[p].fit_gtr = part_fit_gtr[p];
+            parts[p].cand_extra = cand_extra + c0;
+            parts[p].cand_pi_off = cand_pi_off + c0;
+            parts[p].cand_mat_off = cand_mat_off + c0;
+            parts[p].cand_pi = cand_pi;
+            parts[p].cand_ev = cand_ev;
+            parts[p].cand_U = cand_U;
+            parts[p].cand_Uinv = cand_Uinv;
+        }
+        // All partitions side by side: parsimony screens moves, and builds the starting tree where none is given, on these.
+        std::vector<uint8_t> concat_aln((size_t)N * (size_t)concat_M);
+        for (int i = 0; i < N; ++i) {
+            int col_off = 0;
+            for (int p = 0; p < n_parts; ++p) {
+                const int Mp = part_M[p];
+                const uint8_t* src = part_aln + part_aln_off[p] + (size_t)i * Mp;
+                uint8_t* dst = concat_aln.data() + (size_t)i * concat_M + col_off;
+                if (all_dna || part_S[p] == 20) {
+                    std::memcpy(dst, src, (size_t)Mp);
+                } else {
+                    // DNA partition inside mixed DNA+protein proxy: map bases 0..3 -> 0..3, IUPAC/gap -> 20
+                    for (int c = 0; c < Mp; ++c) dst[c] = (src[c] < 4) ? src[c] : 20u;
+                }
+                col_off += Mp;
+            }
+        }
+
+        UnrootedTree T_init;
+        const UnrootedTree* T_init_ptr = nullptr;
+        if (has_init_edges && init_u && init_v && init_bl) {
+            T_init.init_star_or_empty(N);
+            const int E = 2 * N - 3;
+            T_init.edges.resize(E);
+            for (int e = 0; e < E; ++e) {
+                T_init.edges[e] = {init_u[e], init_v[e], std::clamp(init_bl[e], 1e-7, 10.0), 1.0};
+            }
+            T_init.rebuild_adj();
+            T_init_ptr = &T_init;
+        }
+
+        cladon::pathml::ConstraintSet cset;
+        cset.init(N, n_constr, n_words, constr_mask, constr_side);
+        const cladon::pathml::ConstraintSet* cptr = cset.active() ? &cset : nullptr;
+
+        const auto best = all_dna
+            ? cladon::pathml::infer_partitioned_ml_tree_impl<4>(N, parts, concat_aln.data(), concat_M, T_init_ptr, cptr, true)
+            : cladon::pathml::infer_partitioned_ml_tree_impl<20>(N, parts, concat_aln.data(), concat_M, T_init_ptr, cptr, true);
+
+        const std::vector<uint8_t>* prot_ptr = best.protected_edges.empty() ? nullptr : &best.protected_edges;
+        g_last_phylo.newick = best.tree.to_newick(names, collapse_polytomies != 0, min_support_collapse, prot_ptr);
+        g_last_phylo.loglik = best.ll;
+        g_last_phylo.c_hac = 1.0;
+        g_last_phylo.gamma_alpha = best.alpha;
+        g_last_phylo.mu_indel = 0.0;
+        g_last_phylo.n_nni = best.interchanges;
+        g_last_phylo.n_spr = best.regrafts;
+        g_last_phylo.used_pathml = 1;
+        g_last_phylo.used_R = 4;
+        if (out_part_stats) {
+            for (size_t k = 0; k < best.part_stats.size(); ++k) out_part_stats[k] = best.part_stats[k];
+        }
+        return 0;
+#ifdef CLADON_CUDA
+    } catch (const cladon::pathml::device::Unavailable&) {
+        return 2;
+#endif
+    } catch (const std::exception&) {
+        return 1;
+    }
+}
+
 
 const char* cladon_phylo_get_newick(double* out_stats4, int* out_counts7) {
     if (out_stats4) {
@@ -1213,6 +1678,7 @@ const char* cladon_phylo_get_newick(double* out_stats4, int* out_counts7) {
     return g_ret_str.c_str();
 }
 
+#ifndef CLADON_CUDA
 
 // Zero-PyTorch Native C++20 Multi-ISA CLADON-ESM35 CPU protein encoder (FFI exception-safe)
 int cladon_esm35_init(const float* f32_blob, int64_t n_f32, const uint16_t* f16_blob, int64_t n_f16) {
@@ -1310,5 +1776,7 @@ int64_t cladon_msa_cuda_vram_bytes() {
         return 0;
     }
 }
+
+#endif
 
 } // extern "C"

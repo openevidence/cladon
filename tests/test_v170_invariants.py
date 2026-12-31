@@ -1,44 +1,6 @@
 import os, shutil, subprocess, tempfile
 import pytest, cladon
 
-def test_alloc_clvs_preserves_caller_use_f32_clv_guard_cpp():
-    """Verify PhyloMLEngine::alloc_clvs preserves caller-set use_f32_clv=true even for N <= 2,000
-    (prevents wide >2 GiB phylogenomic matrices from being silently overwritten back to FP64)."""
-    gxx = shutil.which("g++")
-    if gxx is None:
-        pytest.skip("g++ unavailable")
-    inc = os.path.join(os.path.dirname(cladon.__file__), "_native")
-    cpp = r"""
-#include <cstdio>
-#include "cladon_phylo_core.hpp"
-int main() {
-    using namespace cladon;
-    PhyloMLEngine eng;
-    eng.N = 16; eng.S = 4; eng.P = 8; eng.R = 4;
-    eng.use_f32_clv = true;
-    UnrootedTree T;
-    T.N = 16;
-    for (int i = 0; i < 15; ++i) T.edges.push_back({i, 16 + (i / 2), 0.1, 1.0});
-    T.rebuild_adj();
-    eng.alloc_clvs(T);
-    if (!eng.use_f32_clv || eng.clv_f32.empty() || !eng.clv.empty()) {
-        std::fprintf(stderr, "FAIL: alloc_clvs overwrote use_f32_clv guard! use_f32=%d f32=%zu f64=%zu\n",
-                     (int)eng.use_f32_clv, eng.clv_f32.size(), eng.clv.size());
-        return 2;
-    }
-    std::printf("OK_F32_CLV_GUARD_PRESERVED\n");
-    return 0;
-}
-"""
-    with tempfile.TemporaryDirectory() as td:
-        src = os.path.join(td, "t_f32.cpp")
-        exe = os.path.join(td, "t_f32")
-        open(src, "w").write(cpp)
-        subprocess.run([gxx, "-O2", "-std=c++20", "-fopenmp", f"-I{inc}", src, "-o", exe], check=True)
-        out = subprocess.run([exe], capture_output=True, text=True, check=True)
-        assert "OK_F32_CLV_GUARD_PRESERVED" in out.stdout
-
-
 def test_balanced_non_palindrome_dna_rc_exact_invariance():
     """Verify exact RF == 0 and |dLL| == 0.0 under reverse complement + random row/column shuffles
     even when every row and every column has perfectly balanced A/T and C/G composition (ties both
@@ -203,8 +165,8 @@ int main() {
     for (int i = 0; i < 4; ++i) mod.R[i * 4 + i] = 0.0;
     mod.alpha = 1.0; mod.rebuild();
     cladon::pathml::Data<4> data(N, M, aln.data());
-    cladon::UnrootedTree T = cladon::build_fitch_mp_tree(N, 500, 4, aln.data());
     cladon::pathml::TreeSearch<4> search(data);
+    cladon::UnrootedTree T = search.start();
     search.engine.set(T, mod);
     const double ll = search.engine.posterior();
     cladon::pathml::branch_supports(search.engine, T, ll, search.near_places(T, mod));

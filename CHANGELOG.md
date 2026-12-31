@@ -1,5 +1,37 @@
 # Changelog
 
+## [1.22.0] - 2026-12-31
+
+### New
+- **One likelihood engine for every tree mode.** Partitions (`-p`), codon positions (`--alphabet codon`), starting trees (`-t`), constraint trees (`-g`), the gap channel (`--indel`) and the structure-aware mixture (`--c20`) all run the same search (interchanges, regrafts, escapes from local optima) and the same branch supports as a plain tree. `--indel` and `--c20` now also work above 1,200 taxa without falling back to a simpler search.
+- **File formats and pipes.** FASTA (plain or `.gz`), PHYLIP, NEXUS, Stockholm (with `#=GC SS_cons` for RNA), Clustal and A3M are read and written; `-` stands for stdin and stdout.
+- **Ambiguity letters count for what they say.** `R/Y/S/W/K/M/B/D/H/V` enter the likelihood as sets of bases, on CPU and GPU.
+- **Base pairs at any distance.** RNA folding no longer stops at a span of 400 nucleotides.
+- `--threads`, `--version`, `--outgroup`, `--midpoint`, `--support-scale`, `--report`, `cladon add --keep-length`, and `benchmarks/reproduce.py`.
+- Repeated alignment columns are counted by binary weights in parsimony, and columns are sorted and packed in parallel: less time and memory on very large nucleotide alignments, with the same trees.
+
+### Changed
+- **Small packages.** The protein encoder (64 MB) is no longer inside the wheels: it is downloaded from GitHub at the first protein alignment, checked by SHA-256 and kept in `~/.cache/cladon` (`CLADON_CACHE_DIR`). `CLADON_WEIGHTS_PATH` names a local copy. Without either, a warning says so and the small built-in encoder is used. Compiled GPU code ships in the Linux wheels only. macOS wheels run on macOS 13 and later.
+- **Relatedness of two or three sequences** is tested with 199 permutations, and with all 719 only where those leave the call open: about 3.6 times faster for most pairs.
+- Unknown `--device` and `alphabet` values, text before the first FASTA header (FASTQ files, for example), alignments without residues, and empty names are refused; 3Di structures whose names match no sequence are reported.
+- `--stats-json` writes standard JSON (`null` for missing numbers); trees and statistics are gzipped for `*.gz`; failures print one line and exit with code 1 or 2.
+- **Identical sequences** are searched once. Copies stand next to each other at length zero, count for the state frequencies, and the branch that sets them apart gets a support like any other.
+- **Alphabet detection** compares the evidence for a nucleotide and an amino-acid reading of the letters, and gives the same answer for files and for sequences in memory, whatever their number.
+- `--indel`: the rate of gaps is fitted together with branch lengths, starting from its best value on the first tree; before, branch lengths bent to a guess.
+- `--indel` or `--c20` together with `-p`, `-t`, `-g` or `--alphabet codon` is refused; before, one of the two was dropped without a word. Partition models that CLADON does not have, and columns in no partition, are reported.
+- An alignment without significant homology gives an unresolved tree in every mode.
+- Two sequences: branch length and likelihood come from one fit, in every mode.
+- Duplicate names, empty files and files without sequences are refused with a clear message and exit code 2.
+
+### Fixed
+- RNA alignment read pair probabilities from before the structure step in one of the two directions.
+- Branch supports with several partitions or channels read memory that was not filled yet, and gaps of regrafts were looked up at the wrong place.
+- Trees as deep as they have taxa no longer exceed the recursion limit when rerooted or rescaled.
+- The tree of two sequences does not depend on which comes first.
+- Ambiguity letters are left out of the base frequencies.
+- `cladon build-native` replaces the library only once the new one is complete.
+- Names with letters outside ASCII are quoted alike on every processor.
+
 ## [1.20.0] - 2026-12-29
 
 ### Windowed Wide-Alignment Phylogeny, 64-Bit Parsimony, and Production Hardening

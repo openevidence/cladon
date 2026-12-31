@@ -1,0 +1,3 @@
+# Encoder weights are fetched on first use; compiled GPU code ships in the Linux wheels.
+include CHANGELOG.md CITATION.cff
+global-exclude *.pt *.fatbin *.so *.dylib

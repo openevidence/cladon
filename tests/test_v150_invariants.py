@@ -239,86 +239,8 @@ int main() {
     subprocess.run([str(exe)], check=True)
 
 
-def test_fitch_mp_n3_guard_cpp(tmp_path):
-    """Mutant-verified C++ check: build_fitch_mp_tree with N=3 constant alignment has 0 self-loops and 3 distinct edges."""
-    gpp = shutil.which("g++")
-    if not gpp:
-        pytest.skip("g++ not available")
-    native_dir = os.path.join(os.path.dirname(cladon.__file__), "_native")
-    src = tmp_path / "chk_fitch3.cpp"
-    exe = tmp_path / "chk_fitch3"
-    src.write_text(r"""
-#include "cladon_phylo_core.hpp"
-#include <cstdio>
-int main() {
-    using namespace cladon;
-    std::vector<uint8_t> aln(3 * 20, 0); // constant alignment, N=3
-    UnrootedTree T = build_fitch_mp_tree(3, 20, 4, aln.data());
-    if ((int)T.edges.size() != 3) { std::fprintf(stderr, "BAD edge count %zu\n", T.edges.size()); return 1; }
-    for (const auto& e : T.edges) {
-        if (e.u == e.v) { std::fprintf(stderr, "SELF-LOOP (%d,%d)\n", e.u, e.v); return 1; }
-    }
-    return 0;
-}
-""")
-    subprocess.run([gpp, "-O2", "-std=c++20", f"-I{native_dir}", str(src), "-o", str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-
-
-def test_spr_sweep_cached_equals_fresh_invalidate_all_cpp(tmp_path):
-    """Mutant-verified C++ check: after multi-move spr_sweep on 40-taxon trees, cached log-likelihood
-    matches fresh invalidate_all() recomputation within 1e-6 (fails if outward invalidation is reverted)."""
-    gpp = shutil.which("g++")
-    if not gpp:
-        pytest.skip("g++ not available")
-    native_dir = os.path.join(os.path.dirname(cladon.__file__), "_native")
-    src = tmp_path / "chk_spr_cache.cpp"
-    exe = tmp_path / "chk_spr_cache"
-    src.write_text(r"""
-#include "cladon_phylo_core.hpp"
-#include <cmath>
-#include <cstdio>
-#include <random>
-int main() {
-    using namespace cladon;
-    for (int seed = 0; seed < 5; ++seed) {
-        std::mt19937_64 rng(9000 + seed);
-        int N = 40, M = 250;
-        std::vector<uint8_t> aln((size_t)N * M);
-        std::vector<uint8_t> anc(M);
-        for (int j = 0; j < M; ++j) anc[j] = rng() % 4;
-        for (int i = 0; i < N; ++i)
-            for (int j = 0; j < M; ++j)
-                aln[(size_t)i * M + j] = (rng() % 4 == 0) ? (rng() % 4) : anc[j];
-        CTMCEigen mod; double R[16]; double pi[4] = {0.25, 0.25, 0.25, 0.25};
-        for (int i = 0; i < 16; ++i) R[i] = 1.0;
-        build_reversible_from_R_pi(4, R, pi, mod);
-        UnrootedTree T = build_fitch_mp_tree(N, M, 4, aln.data());
-        PhyloMLEngine eng; eng.R = 4; eng.model = mod;
-        PhyloMLEngine::make_gamma4_rates(1.0, eng.cat_rates, eng.cat_weights, 4);
-        eng.setup_patterns(N, M, 4, aln.data(), nullptr, nullptr, nullptr);
-        eng.has_aux_indel = false;
-        eng.alloc_clvs(T);
-        eng.invalidate_all();
-        double cur_ll = eng.edge_loglik(T, 0, T.edges[0].length);
-        eng.spr_sweep(T, cur_ll, 4, nullptr, nullptr, 2, nullptr);
-        double cached_ll = cur_ll;
-        eng.invalidate_all();
-        double fresh_ll = eng.edge_loglik(T, 0, T.edges[0].length);
-        if (std::fabs(cached_ll - fresh_ll) > 1e-6) {
-            std::fprintf(stderr, "SEED %d STALE CLV: cached=%.8f fresh=%.8f diff=%.8f\n", seed, cached_ll, fresh_ll, std::fabs(cached_ll - fresh_ll));
-            return 1;
-        }
-    }
-    return 0;
-}
-""")
-    subprocess.run([gpp, "-O2", "-std=c++20", f"-I{native_dir}", str(src), "-o", str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-
-
-def test_indel_dna_large_n_uses_r2_not_r4():
-    """Verify --indel on N > 2,000 DNA routes cleanly to landmark_bme_g2_f32_nni (not PathML R=4)."""
+def test_indel_dna_large_n_uses_full_pathml_g4_spr():
+    """Verify --indel on N > 2,000 DNA uses full-capability windowed PathML (Gamma-4 + full SPR, zero R=2 degradation)."""
     cl = cladon.Cladon(device="cpu")
     rng = np.random.default_rng(15015)
     dna = np.array(list("ACGT"))
@@ -330,8 +252,8 @@ def test_indel_dna_large_n_uses_r2_not_r4():
             s[10] = "-"
         recs.append((f"d{i:04d}", "".join(s)))
     tr = cl.infer_tree(recs, alphabet="dna", use_indel_model=True)
-    assert tr.stats["tree_scaling_path"] == "landmark_bme_g2_f32_nni"
-    assert tr.stats["n_rate_categories"] == 2
+    assert tr.stats["tree_scaling_path"] == "pathml_g4_spr"
+    assert tr.stats["n_rate_categories"] == 4
     assert tr.stats["used_indel"] == 1
 
 

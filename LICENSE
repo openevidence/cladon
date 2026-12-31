@@ -22,6 +22,6 @@ SOFTWARE.
 
 ---
 
-Third-party attribution: Bundled protein encoder weights incorporate Meta FAIR's
+Third-party attribution: The protein encoder weights incorporate Meta FAIR's
 ESM-2 35M backbone (Copyright (c) Meta Platforms, Inc. and affiliates, MIT License).
 See THIRD_PARTY_NOTICES.md for the complete third-party license notices and citations.

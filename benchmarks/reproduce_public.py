@@ -3,7 +3,7 @@
 Self-contained public reproducibility & verification script for CLADON (live PyPI package).
 
 Exercises CLADON's public Python API and CLI end-to-end on synthetic/public biological data
-with zero private paths and zero external downloads:
+with zero private paths. The only download is the protein encoder, which CLADON fetches at its first protein alignment:
   1. Zero-PyTorch runtime & package import check
   2. Protein MSA + homology calibration + ML phylogeny with known-topology recovery
   3. Direct Foldseek 3Di structural override & incremental `add_to_alignment`
@@ -13,7 +13,7 @@ with zero private paths and zero external downloads:
   7. CLI end-to-end (`align`, `add`, `tree`, `run`) + strict Newick grammar verification
 
 Usage:
-    pip install cladon==1.20.0
+    pip install cladon
     python reproduce_public.py
 """
 from __future__ import annotations
@@ -240,7 +240,7 @@ def main() -> int:
     msa, tree = align_and_tree(prots)
     dt_pt = time.perf_counter() - t0
     assert msa.alphabet == "protein"
-    assert msa.stats["encoder"] == "cladon_esm35", f"Expected bundled ESM35, got {msa.stats['encoder']}"
+    assert msa.stats["encoder"] == "cladon_esm35", f"Expected the ESM35 encoder, got {msa.stats['encoder']}"
     assert msa.homologous is True and msa.homology_p < 0.01
     assert len(set(len(s) for s in msa.aligned_seqs)) == 1
     for (_, orig), aln in zip(prots, msa.aligned_seqs):

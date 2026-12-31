@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <cstring>
 #include <vector>
 
 namespace cladon {
@@ -183,6 +184,7 @@ template<int S> struct Device {
     const void* cached_resamp_ptr = nullptr;
     int cached_resamp_from = -1;
 
+    const void* uploaded_owner = nullptr;
     uint64_t uploaded_sites_ver = 0;
     uint64_t uploaded_tree_ver = 0;
     uint64_t uploaded_post_ver = 0;
@@ -202,14 +204,42 @@ template<int S> struct Device {
         d_slope.clear(); d_joint.clear(); d_bare_out.clear();
         d_sums_f64.clear(); d_slope_f64.clear(); d_joint_f64.clear();
         d_rx.clear(); d_ry.clear(); d_rfreq.clear(); d_rrare.clear(); d_rplace.clear();
+        uploaded_owner = nullptr;
         cached_resamp_ptr = nullptr; cached_resamp_from = -1;
         swept_b0 = -1; swept_span = -1; swept_root = -1; swept_mask = 0; cache_all_rates = false;
     }
 
     template<class Engine>
     void sync_static(const Engine& q) {
+        if (uploaded_owner != (const void*)&q) {
+            uploaded_owner = (const void*)&q;
+            uploaded_sites_ver = 0;
+            uploaded_post_ver = 0;
+            uploaded_tree_ver = 0;
+            uploaded_table_ver = 0;
+            swept_b0 = -1; swept_span = -1; swept_root = -1; swept_mask = 0; cache_all_rates = false;
+        }
         if (uploaded_sites_ver != q.sites_ver) {
-            d_tips.copy(q.tips.data(), q.tips.size());
+            if constexpr (S == 4) {
+                const size_t total = (size_t)q.blocks() * q.data.n * W;
+                d_tips.reserve(total);
+                std::vector<uint8_t> row_buf((size_t)q.data.n * W);
+                for (int b = 0; b < q.blocks(); ++b) {
+                    const uint8_t* src = q.tips.data() + (size_t)b * q.data.n * 8;
+                    for (int v = 0; v < q.data.n; ++v) {
+                        uint64_t pk; std::memcpy(&pk, src + (size_t)v * 8, sizeof(pk));
+                        if (!q.data.has_iupac) {
+                            for (int j = 0; j < W; ++j) row_buf[(size_t)v * W + j] = (uint8_t)((pk >> (4 * j)) & 15u);
+                        } else {
+                            constexpr uint8_t lut[16] = {4, 0, 1, 19, 2, 21, 22, 23, 3, 25, 26, 27, 28, 29, 30, 4};
+                            for (int j = 0; j < W; ++j) row_buf[(size_t)v * W + j] = lut[(pk >> (4 * j)) & 15u];
+                        }
+                    }
+                    copy_to_device(d_tips.data + (size_t)b * q.data.n * W, row_buf.data(), row_buf.size());
+                }
+            } else {
+                d_tips.copy(q.tips.data(), q.tips.size());
+            }
             d_count.copy(q.count.data(), q.count.size());
             uploaded_sites_ver = q.sites_ver;
         }
@@ -697,7 +727,8 @@ template<int S> struct Device {
         const float least = 0.0f;
 
         // Exact CPU accumulation structure (matches TreeEngine::whole chunking bit-for-bit!)
-        const bool chunked_acc = (nb >= 4 * nw || nw == 1 || nb > 128);
+        (void)nw;
+        const bool chunked_acc = false; // exact flat b=0..nb-1 double reduction matching CPU TreeEngine::whole() 0-ULP bit-for-bit
         const int acc_span = chunked_acc ? (nb + 127) / 128 : 1;
         std::vector<double> cur_s_sum(slopes ? slopes->size() : 0, 0.0);
         std::vector<double> cur_j_sum(joint ? joint->size() : 0, 0.0);
