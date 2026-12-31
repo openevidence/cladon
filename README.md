@@ -1,5 +1,7 @@
 # CLADON
 
+Part of [Panbiota](https://github.com/openevidence/panbiota) — OpenEvidence's open-source computational biology stack.
+
 https://github.com/user-attachments/assets/4937bf23-dbb5-40a0-aa81-c444e52279b3
 
 **CLADON aligns protein, DNA, RNA, and coding sequences and builds maximum-likelihood phylogenetic trees from one fast native engine with no dataset-specific tuning.**
