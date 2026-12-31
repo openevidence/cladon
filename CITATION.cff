@@ -20,3 +20,45 @@ keywords:
   - structural bioinformatics
   - protein language models
   - 3Di structural alphabet
+references:
+  - type: article
+    title: "Evolutionary-scale prediction of atomic-level protein structure with a language model"
+    authors:
+      - family-names: Lin
+        given-names: Zeming
+      - family-names: Akin
+        given-names: Halil
+      - family-names: Rao
+        given-names: Roshan
+      - family-names: Hie
+        given-names: Brian
+      - family-names: Rives
+        given-names: Alexander
+    journal: "Science"
+    volume: 379
+    issue: 6637
+    start: 1123
+    end: 1130
+    year: 2023
+    doi: "10.1126/science.ade2574"
+  - type: article
+    title: "Fast and accurate protein structure search with Foldseek"
+    authors:
+      - family-names: van Kempen
+        given-names: Michel
+      - family-names: Kim
+        given-names: Stephanie S.
+      - family-names: Tumescheit
+        given-names: Charlotte
+      - family-names: Mirdita
+        given-names: Milot
+      - family-names: Söding
+        given-names: Johannes
+      - family-names: Steinegger
+        given-names: Martin
+    journal: "Nature Biotechnology"
+    volume: 42
+    start: 243
+    end: 246
+    year: 2024
+    doi: "10.1038/s41587-023-01773-0"

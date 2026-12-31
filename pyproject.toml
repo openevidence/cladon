@@ -9,7 +9,7 @@ description = "Structure-aware multiple sequence alignment and phylogenetic tree
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 authors = [
     { name = "Alexander Tarashansky", email = "alec@openevidence.com" },
 ]
@@ -26,6 +26,12 @@ classifiers = [
 dependencies = [
     "numpy>=1.24",
 ]
+
+[project.urls]
+Homepage = "https://github.com/openevidence/cladon"
+Repository = "https://github.com/openevidence/cladon"
+Issues = "https://github.com/openevidence/cladon/issues"
+Changelog = "https://github.com/openevidence/cladon/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 plm = ["torch>=2.1"]
