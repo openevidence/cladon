@@ -15,6 +15,7 @@
 #include <mutex>
 #include "cladon_phylo_core.hpp"
 #include "cladon_pair_engine.hpp"
+#include "cladon_tile_engine.hpp"
 #include "cladon_rna_align.hpp"
 #include "cladon_msa_core.hpp"
 #include "cladon_msa_cuda_host.hpp"
@@ -201,7 +202,9 @@ struct TiledWeightedSinkhornEBA {
         w_evt = (float)std::log1p(sum_er * inv_d1 + sum_ec * inv_d2);
     }
 
-    inline void transform_tile(const float* raw_tile, size_t wide, int i0, int bh, int M2, float scale_we, float shift, float* out_tile) const {
+    // Rows i0 .. i0 + bh - 1, columns j0 .. j0 + n - 1.
+    inline void transform_tile(const float* raw_tile, size_t wide, int i0, int bh, int j0, int n, float scale_we, float shift, float* out_tile) const {
+        const float *const cm = cmu.data() + j0, *const ci = cinv.data() + j0, *const be = beta.data() + j0, *const cm2 = cmu2.data() + j0, *const ci2 = cinv2.data() + j0;
         for (int r = 0; r < bh; ++r) {
             const int i = i0 + r;
             const float* src = raw_tile + (size_t)r * wide;
@@ -210,13 +213,35 @@ struct TiledWeightedSinkhornEBA {
 #ifdef _OPENMP
             #pragma omp simd
 #endif
-            for (int j = 0; j < M2; ++j) {
-                const float z1 = 0.5f * ((src[j] - rm) * ri + (src[j] - cmu[j]) * cinv[j]);
-                const float u = z1 - (ai + beta[j]);
-                const float z2 = 0.5f * ((u - rm2) * ri2 + (u - cmu2[j]) * cinv2[j]);
+            for (int j = 0; j < n; ++j) {
+                const float z1 = 0.5f * ((src[j] - rm) * ri + (src[j] - cm[j]) * ci[j]);
+                const float u = z1 - (ai + be[j]);
+                const float z2 = 0.5f * ((u - rm2) * ri2 + (u - cm2[j]) * ci2[j]);
                 dst[j] = scale_we * (z2 + shift);
             }
-            for (size_t j = M2; j < wide; ++j) dst[j] = 0.0f;
+            for (size_t j = n; j < wide; ++j) dst[j] = 0.0f;
+        }
+    }
+};
+
+// Match weights held in a dense matrix with rows of `stride` floats, for the tile kernel. turn: rows and columns exchanged.
+struct DenseWeights {
+    const float* e;
+    size_t stride;
+    bool turn;
+    void operator()(int i0, int rows, int j0, int cols, float* out, size_t wide) const {
+        if (!turn) {
+            for (int r = 0; r < rows; ++r) std::memcpy(out + (size_t)r * wide, e + (size_t)(i0 + r) * stride + j0, (size_t)cols * sizeof(float));
+            return;
+        }
+        constexpr int STEP = 16; // columns written at a time
+        for (int c0 = 0; c0 < cols; c0 += STEP) {
+            const int c1 = std::min(cols, c0 + STEP);
+            const float* const from = e + (size_t)(j0 + c0) * stride + i0;
+            for (int r = 0; r < rows; ++r) {
+                float* const to = out + (size_t)r * wide + c0;
+                for (int c = c0; c < c1; ++c) to[c - c0] = from[(size_t)(c - c0) * stride + r];
+            }
         }
     }
 };
@@ -1086,7 +1111,7 @@ struct UnifiedSolver {
         #pragma omp parallel if (par)
 #endif
         {
-            pairs::Work pwork;
+            tiles::Work pwork;
             pairs::FenwickMax fw;
             vector<pairs::SparseEntry> buf;
             vector<array<int, 2>> path;
@@ -1130,10 +1155,11 @@ struct UnifiedSolver {
                     const float we_t = w_emb * tsink.w_evt;
 
                     const bool use_emb_tile = (has_emb && ident_bg && Lu >= 6 && Lv >= 6);
-                    auto eval_pair_tile_raw = [&](int sc, int i0, int bh, float* dst, size_t wstride) {
+                    // Scores of residues i0 .. i0 + bh - 1 of x against j0 .. j0 + n - 1 of y
+                    auto eval_pair_tile_raw = [&](int sc, int i0, int bh, int j0, int n, float* dst, size_t wstride) {
                         if (use_emb_tile) {
-                            pairs::products_nt(eu_ptr + (size_t)i0 * D_emb, bh, ev_ptr, Lv, D_emb, G_tmp.data(), wstride);
-                            tsink.transform_tile(G_tmp.data(), wstride, i0, bh, Lv, we_t, -0.5f, dst);
+                            pairs::products_nt(eu_ptr + (size_t)i0 * D_emb, bh, ev_ptr + (size_t)j0 * D_emb, n, D_emb, G_tmp.data(), wstride);
+                            tsink.transform_tile(G_tmp.data(), wstride, i0, bh, j0, n, we_t, -0.5f, dst);
                         } else {
                             for (int r = 0; r < bh; ++r) {
                                 std::memset(dst + (size_t)r * wstride, 0, wstride * sizeof(float));
@@ -1145,20 +1171,20 @@ struct UnifiedSolver {
                                 const uint8_t a = aau[i0 + r];
                                 if (a < A_dim) {
                                     const float* mr = log_M_seq[sc].data() + (size_t)a * A_dim;
-                                    for (int j = 0; j < Lv; ++j) {
-                                        const uint8_t b = aav[j];
+                                    for (int j = 0; j < n; ++j) {
+                                        const uint8_t b = aav[j0 + j];
                                         if (b < A_dim) sr[j] += w_seq * mr[b];
                                     }
                                 }
                             }
                         }
                         if (has_pssm) {
-                            pairs::products_nt(qp_flat + (size_t)(gu + i0) * 20, bh, dp_scaled.data() + (size_t)gv * 20, Lv, 20, G_tmp.data(), wstride);
+                            pairs::products_nt(qp_flat + (size_t)(gu + i0) * 20, bh, dp_scaled.data() + (size_t)(gv + j0) * 20, n, 20, G_tmp.data(), wstride);
                             pairs::add_w_log(dst, G_tmp.data(), (size_t)bh * wstride, w_pssm, 1e-12f);
                         }
                         if (has_3di) {
                             const auto& d3s = (sc == 0) ? d3_near : d3_far;
-                            pairs::products_nt(q3_flat + (size_t)(gu + i0) * 20, bh, d3s.data() + (size_t)gv * 20, Lv, 20, G_tmp.data(), wstride);
+                            pairs::products_nt(q3_flat + (size_t)(gu + i0) * 20, bh, d3s.data() + (size_t)(gv + j0) * 20, n, 20, G_tmp.data(), wstride);
                             pairs::add_w_log(dst, G_tmp.data(), (size_t)bh * wstride, w_3di, 1e-12f);
                         }
                     };
@@ -1173,7 +1199,7 @@ struct UnifiedSolver {
                             vector<double> ka_samp;
                             ka_samp.reserve(1024);
                             for (int i = 0; i < Lu; i += st1) {
-                                eval_pair_tile_raw(sc, i, 1, raw_s.data(), w_pad);
+                                eval_pair_tile_raw(sc, i, 1, 0, Lv, raw_s.data(), w_pad);
                                 for (int j = 0; j < Lv; j += st2) {
                                     if (std::fabs((double)i / std::max(1, Lu) - (double)j / std::max(1, Lv)) <= std::max(0.08, 4.0 / (double)std::max(1, std::min(Lu, Lv)))) continue;
                                     ka_samp.push_back((double)raw_s[j]);
@@ -1183,40 +1209,33 @@ struct UnifiedSolver {
                         }
                         const float b_sc = betas[sc];
                         if (Lu >= Lv) {
-                            pairs::sum_alignments_tiled(
-                                Lu, Lv,
-                                [&](int i0, int bh, float* e_out, float* l_out, size_t wstr) {
-                                    eval_pair_tile_raw(sc, i0, bh, e_out, wstr);
-                                    if (l_out) {
-                                        for (int r = 0; r < bh; ++r) {
-                                            const float* src = e_out + (size_t)r * wstr;
-                                            float* lr = l_out + (size_t)r * wstr;
-                                            for (int j = 0; j < Lv; ++j) lr[j] = b_sc * src[j];
-                                            for (size_t j = Lv; j < wstr; ++j) lr[j] = 0.0f;
-                                        }
-                                    }
-                                    pairs::scale_exp_rows(e_out, e_out, bh, Lv, wstr, b_sc);
-                                },
-                                gaps, 5e-4f, (sc == 0 ? sp0 : sp1), pwork
-                            );
+                            auto weights = [&](int i0, int bh, int j0, int n, float* out, size_t wide) {
+                                const size_t w_n = ((size_t)n + 15) / 16 * 16;
+                                eval_pair_tile_raw(sc, i0, bh, j0, n, raw_s.data(), w_n);
+                                pairs::scale_exp_rows(raw_s.data(), raw_s.data(), bh, n, w_n, b_sc);
+                                for (int r = 0; r < bh; ++r) std::memcpy(out + (size_t)r * wide, raw_s.data() + (size_t)r * w_n, (size_t)n * sizeof(float));
+                            };
+                            tiles::sum_pair(Lu, Lv, weights, gaps, tiles::Windows::full(Lu, Lv), 5e-4f, (sc == 0 ? sp0 : sp1), pwork);
                         } else {
                             // Canonical A >= B orientation on tiled >4M pairs: evaluate on (Lv, Lu) and transpose Sparse!
                             const size_t w_pad_u = ((size_t)Lu + 15) / 16 * 16;
-                            vector<float> G_tmp_T(65 * w_pad_u);
-                            auto eval_pair_tile_raw_T = [&](int j0, int bh, float* dst, size_t wstride) {
+                            vector<float> G_tmp_T(tiles::TILE * w_pad_u), raw_T(tiles::TILE * w_pad_u);
+                            // Scores of residues j0 .. j0 + bh - 1 of y against i0 .. i0 + n - 1 of x
+                            auto eval_pair_tile_raw_T = [&](int j0, int bh, int i0, int n, float* dst, size_t wstride) {
                                 if (use_emb_tile) {
-                                    pairs::products_nt(ev_ptr + (size_t)j0 * D_emb, bh, eu_ptr, Lu, D_emb, G_tmp_T.data(), wstride);
+                                    pairs::products_nt(ev_ptr + (size_t)j0 * D_emb, bh, eu_ptr + (size_t)i0 * D_emb, n, D_emb, G_tmp_T.data(), wstride);
                                     for (int r = 0; r < bh; ++r) {
                                         const int j = j0 + r;
                                         const float* gr = G_tmp_T.data() + (size_t)r * wstride;
                                         float* dr = dst + (size_t)r * wstride;
-                                        for (int i = 0; i < Lu; ++i) {
-                                            const float z1 = 0.5f * ((gr[i] - tsink.rmu[i]) * tsink.rinv[i] + (gr[i] - tsink.cmu[j]) * tsink.cinv[j]);
+                                        for (int k = 0; k < n; ++k) {
+                                            const int i = i0 + k;
+                                            const float z1 = 0.5f * ((gr[k] - tsink.rmu[i]) * tsink.rinv[i] + (gr[k] - tsink.cmu[j]) * tsink.cinv[j]);
                                             const float u = z1 - (tsink.alpha[i] + tsink.beta[j]);
                                             const float z2 = 0.5f * ((u - tsink.rmu2[i]) * tsink.rinv2[i] + (u - tsink.cmu2[j]) * tsink.cinv2[j]);
-                                            dr[i] = we_t * (z2 - 0.5f);
+                                            dr[k] = we_t * (z2 - 0.5f);
                                         }
-                                        for (size_t i = Lu; i < wstride; ++i) dr[i] = 0.0f;
+                                        for (size_t k = n; k < wstride; ++k) dr[k] = 0.0f;
                                     }
                                 } else {
                                     for (int r = 0; r < bh; ++r) std::memset(dst + (size_t)r * wstride, 0, wstride * sizeof(float));
@@ -1226,40 +1245,31 @@ struct UnifiedSolver {
                                         float* sr = dst + (size_t)r * wstride;
                                         const uint8_t b = aav[j0 + r];
                                         if (b < A_dim) {
-                                            for (int i = 0; i < Lu; ++i) {
-                                                const uint8_t a = aau[i];
-                                                if (a < A_dim) sr[i] += w_seq * log_M_seq[sc][(size_t)a * A_dim + b];
+                                            for (int k = 0; k < n; ++k) {
+                                                const uint8_t a = aau[i0 + k];
+                                                if (a < A_dim) sr[k] += w_seq * log_M_seq[sc][(size_t)a * A_dim + b];
                                             }
                                         }
                                     }
                                 }
                                 if (has_pssm) {
-                                    pairs::products_nt(dp_scaled.data() + (size_t)(gv + j0) * 20, bh, qp_flat + (size_t)gu * 20, Lu, 20, G_tmp_T.data(), wstride);
+                                    pairs::products_nt(dp_scaled.data() + (size_t)(gv + j0) * 20, bh, qp_flat + (size_t)(gu + i0) * 20, n, 20, G_tmp_T.data(), wstride);
                                     pairs::add_w_log(dst, G_tmp_T.data(), (size_t)bh * wstride, w_pssm, 1e-12f);
                                 }
                                 if (has_3di) {
                                     const auto& d3s = (sc == 0) ? d3_near : d3_far;
-                                    pairs::products_nt(d3s.data() + (size_t)(gv + j0) * 20, bh, q3_flat + (size_t)gu * 20, Lu, 20, G_tmp_T.data(), wstride);
+                                    pairs::products_nt(d3s.data() + (size_t)(gv + j0) * 20, bh, q3_flat + (size_t)(gu + i0) * 20, n, 20, G_tmp_T.data(), wstride);
                                     pairs::add_w_log(dst, G_tmp_T.data(), (size_t)bh * wstride, w_3di, 1e-12f);
                                 }
                             };
                             pairs::Sparse sp_T;
-                            pairs::sum_alignments_tiled(
-                                Lv, Lu,
-                                [&](int j0, int bh, float* e_out, float* l_out, size_t wstr) {
-                                    eval_pair_tile_raw_T(j0, bh, e_out, wstr);
-                                    if (l_out) {
-                                        for (int r = 0; r < bh; ++r) {
-                                            const float* src = e_out + (size_t)r * wstr;
-                                            float* lr = l_out + (size_t)r * wstr;
-                                            for (int i = 0; i < Lu; ++i) lr[i] = b_sc * src[i];
-                                            for (size_t i = Lu; i < wstr; ++i) lr[i] = 0.0f;
-                                        }
-                                    }
-                                    pairs::scale_exp_rows(e_out, e_out, bh, Lu, wstr, b_sc);
-                                },
-                                gaps, 5e-4f, sp_T, pwork
-                            );
+                            auto weights = [&](int j0, int bh, int i0, int n, float* out, size_t wide) {
+                                const size_t w_n = ((size_t)n + 15) / 16 * 16;
+                                eval_pair_tile_raw_T(j0, bh, i0, n, raw_T.data(), w_n);
+                                pairs::scale_exp_rows(raw_T.data(), raw_T.data(), bh, n, w_n, b_sc);
+                                for (int r = 0; r < bh; ++r) std::memcpy(out + (size_t)r * wide, raw_T.data() + (size_t)r * w_n, (size_t)n * sizeof(float));
+                            };
+                            tiles::sum_pair(Lv, Lu, weights, gaps, tiles::Windows::full(Lv, Lu), 5e-4f, sp_T, pwork);
                             pairs::transpose_sparse_inplace(sp_T, (sc == 0 ? sp0 : sp1));
                         }
                     }
@@ -1333,7 +1343,13 @@ struct UnifiedSolver {
                             beta = solve_ka_beta_from_sample(ka_samp);
                         }
                         pairs::scale_exp_rows(S_mat.data(), E_mat.data(), Lu, Lv, wide, beta);
-                        pairs::sum_alignments(Lu, Lv, E_mat.data(), wide, gaps, 5e-4f, sp_k, pwork, S_mat.data(), wide, beta);
+                        // Rows are the longer sequence, so that exchanging x and y gives the same bits
+                        const bool turn = Lu < Lv;
+                        const int A = std::max(Lu, Lv), B = std::min(Lu, Lv);
+                        const DenseWeights weights{E_mat.data(), wide, turn};
+                        pairs::Sparse turned;
+                        tiles::sum_pair(A, B, weights, gaps, tiles::Windows::full(A, B), 5e-4f, turn ? turned : sp_k, pwork);
+                        if (turn) pairs::transpose_sparse_inplace(turned, sp_k);
                         return beta;
                     };
 
@@ -2422,7 +2438,7 @@ struct UnifiedSolver {
         #pragma omp parallel if (par)
 #endif
         {
-            pairs::Work pwork;
+            tiles::Work pwork;
             pairs::FenwickMax fw;
             vector<double> v(K), occ(M), mm(M + 1), md(M + 1), dm(M + 1), dd(M + 1), cm0, cm1;
             vector<float> Z_tpl, E_qry, Q_seq_n, Q_seq_f, Q3_n, Q3_f, QP_tpl;
@@ -2636,15 +2652,8 @@ struct UnifiedSolver {
                             beta = solve_ka_beta_from_sample(ka_samp);
                         }
                         pairs::scale_exp_rows(S_mat.data(), S_mat.data(), M, L, wide_l, beta);
-                        auto eval_s = [&](int c0, int c1, float* buf, size_t wide) {
-                            for (int c = c0; c < c1; ++c) {
-                                float* dst = buf + (size_t)(c - c0) * wide;
-                                dst[0] = 0.0f;
-                                std::memcpy(dst + 1, S_mat.data() + (size_t)c * wide_l, (size_t)L * sizeof(float));
-                                if (wide > (size_t)L + 1) std::memset(dst + L + 1, 0, (wide - L - 1) * sizeof(float));
-                            }
-                        };
-                        pairs::sum_template(M, L, eval_s, ts, 1e-3f, sp_out, cm_out, pwork);
+                        const DenseWeights weights{S_mat.data(), wide_l, false};
+                        tiles::sum_template(M, L, weights, ts, tiles::Windows::full(M, L + 1), 1e-3f, sp_out, cm_out, pwork);
                     };
 
                     run_dense_scale(S_near_d, sp0, cm0);
@@ -2658,7 +2667,6 @@ struct UnifiedSolver {
                         tiled_eba.init(Z_tpl.data(), M, E_qry.data(), L, D_emb, occ.data());
                         we_tiled = w_emb * tiled_eba.w_evt;
                     }
-                    const size_t wide_l = ((size_t)L + 15) / 16 * 16;
                     auto run_tiled_scale = [&](int sc_k, pairs::Sparse& sp_out, vector<double>& cm_out) {
                         const float* Q_seq_k = (sc_k == 0) ? Q_seq_n.data() : Q_seq_f.data();
                         const float* Q3_k = has_3di ? ((sc_k == 0) ? Q3_n.data() : Q3_f.data()) : nullptr;
@@ -2703,41 +2711,34 @@ struct UnifiedSolver {
                         beta = solve_ka_beta_from_sample(ka_samp);
                         }
 
-                        auto eval_s = [&](int c0, int c1, float* buf, size_t wide) {
-                            const int bh = c1 - c0;
-                            raw_tile.assign((size_t)bh * wide_l, 0.0f);
+                        // Template columns c0 .. c0 + bh - 1 against residues j0 .. j0 + n - 1
+                        auto weights = [&](int c0, int bh, int j0, int n, float* out, size_t wide) {
+                            const size_t w_n = ((size_t)n + 15) / 16 * 16;
+                            raw_tile.assign((size_t)bh * w_n, 0.0f);
+                            eba_tile.resize((size_t)bh * w_n);
                             if (use_tiled_emb) {
-                                eba_tile.resize((size_t)bh * wide_l);
-                                pairs::products_nt(Z_tpl.data() + (size_t)c0 * D_emb, bh, E_qry.data(), L, D_emb, eba_tile.data(), wide_l);
-                                tiled_eba.transform_tile(eba_tile.data(), wide_l, c0, bh, L, we_tiled, -0.5f, raw_tile.data());
+                                pairs::products_nt(Z_tpl.data() + (size_t)c0 * D_emb, bh, E_qry.data() + (size_t)j0 * D_emb, n, D_emb, eba_tile.data(), w_n);
+                                tiled_eba.transform_tile(eba_tile.data(), w_n, c0, bh, j0, n, we_tiled, -0.5f, raw_tile.data());
                             }
                             if (Q3_k) {
-                                eba_tile.resize((size_t)bh * wide_l);
-                                pairs::products_nt(Q3_k + (size_t)c0 * 20, bh, q3_flat + (size_t)ga0 * 20, L, 20, eba_tile.data(), wide_l);
-                                pairs::add_w_log(raw_tile.data(), eba_tile.data(), (size_t)bh * wide_l, w_3di, 1e-6f);
+                                pairs::products_nt(Q3_k + (size_t)c0 * 20, bh, q3_flat + (size_t)(ga0 + j0) * 20, n, 20, eba_tile.data(), w_n);
+                                pairs::add_w_log(raw_tile.data(), eba_tile.data(), (size_t)bh * w_n, w_3di, 1e-6f);
                             }
                             if (has_pssm) {
-                                eba_tile.resize((size_t)bh * wide_l);
-                                pairs::products_nt(QP_tpl.data() + (size_t)c0 * 20, bh, qp_flat + (size_t)ga0 * 20, L, 20, eba_tile.data(), wide_l);
-                                pairs::add_w_log(raw_tile.data(), eba_tile.data(), (size_t)bh * wide_l, w_pssm, 1e-6f);
+                                pairs::products_nt(QP_tpl.data() + (size_t)c0 * 20, bh, qp_flat + (size_t)(ga0 + j0) * 20, n, 20, eba_tile.data(), w_n);
+                                pairs::add_w_log(raw_tile.data(), eba_tile.data(), (size_t)bh * w_n, w_pssm, 1e-6f);
                             }
                             if (w_seq > 0.0f) {
                                 for (int r = 0; r < bh; ++r) {
-                                    float* sr = raw_tile.data() + (size_t)r * wide_l;
+                                    float* sr = raw_tile.data() + (size_t)r * w_n;
                                     const float* qsm = Q_seq_k + (size_t)(c0 + r) * A_dim;
-                                    for (int j = 0; j < L; ++j) if (aa_q[j] < A_dim) sr[j] += qsm[aa_q[j]];
+                                    for (int j = 0; j < n; ++j) if (aa_q[j0 + j] < A_dim) sr[j] += qsm[aa_q[j0 + j]];
                                 }
                             }
-                            pairs::scale_exp_rows(raw_tile.data(), raw_tile.data(), bh, L, wide_l, beta);
-                            for (int r = 0; r < bh; ++r) {
-                                const float* sr = raw_tile.data() + (size_t)r * wide_l;
-                                float* dst = buf + (size_t)r * wide;
-                                dst[0] = 0.0f;
-                                std::memcpy(dst + 1, sr, (size_t)L * sizeof(float));
-                                if (wide > (size_t)L + 1) std::memset(dst + L + 1, 0, (wide - L - 1) * sizeof(float));
-                            }
+                            pairs::scale_exp_rows(raw_tile.data(), raw_tile.data(), bh, n, w_n, beta);
+                            for (int r = 0; r < bh; ++r) std::memcpy(out + (size_t)r * wide, raw_tile.data() + (size_t)r * w_n, (size_t)n * sizeof(float));
                         };
-                        pairs::sum_template(M, L, eval_s, ts, 1e-3f, sp_out, cm_out, pwork);
+                        tiles::sum_template(M, L, weights, ts, tiles::Windows::full(M, L + 1), 1e-3f, sp_out, cm_out, pwork);
                     };
 
                     run_tiled_scale(0, sp0, cm0);

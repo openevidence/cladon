@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.22.1] - 2027-01-01
+
+Same alignments, faster. Trees, GPU code, file formats and options are unchanged.
+
+- **Long sequences.** The two alignment recursions (sequence against sequence, and sequence against profile) now run in 64 × 64 tiles that each keep their own exponent, as RNA structure alignment already did. Before, pairs of related sequences longer than about 1,000 letters left the range of double precision and were computed again with logarithms, which is over ten times slower. On 16 CPU threads, eight DNA sequences of 1,000 nt align about 6 times faster, of 1,500 nt about 3 times and of 2,600 nt more than 50 times. Four RNAs of 5,000 nt align in 0.6 s instead of 23 s, with 12% more memory. On BAliBASE 3, the time spent outside the protein encoder falls to about a third.
+- **Not faster.** When the pairs above 4 million cells in one group add up to more than 512 million cells (for example 12 sequences of 3,000 nt), they still take the narrower banded path of 1.22.0 and need the same time.
+- **Tests.** Posteriors of the tiled and the whole-row recursions are compared for pairs and profiles from 1 letter to beyond 4 million cells, with either sequence the longer one.
+
 ## [1.22.0] - 2026-12-31
 
 ### New

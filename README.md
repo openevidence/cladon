@@ -84,7 +84,7 @@ Full release notes live in [CHANGELOG.md](https://github.com/openevidence/cladon
   author  = {Tarashansky, Alexander and {OpenEvidence}},
   title   = {CLADON: Structure-Aware Multiple Sequence Alignment and Phylogenetic Tree Inference},
   year    = {2026},
-  version = {1.22.0},
+  version = {1.22.1},
   url     = {https://github.com/openevidence/cladon},
   license = {MIT},
   note    = {Corresponding author: OpenEvidence}
